@@ -9,3 +9,4 @@ pandas
 pydantic
 requests
 python-dotenv
+streamlit-mic-recorder
