@@ -1,9 +1,6 @@
 streamlit==1.68.0
 groq==1.7.0
 streamlit-mic-recorder==0.0.8
-streamlit-lottie==0.0.5
-streamlit-option-menu==0.4.0
-streamlit-extras==1.6.0
 fpdf2==2.9.0
 uharfbuzz==0.57.0
 Pillow==13.0.0
