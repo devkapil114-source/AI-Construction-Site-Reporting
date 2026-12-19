@@ -1,34 +1,59 @@
 """
 ================================================================================
-AI Construction Site Reporting Assistant (Prototype / MVP)
-PakAngels Generative & Agentic AI Training - Cohort 12 Mid-Term Hackathon
-Document: PRD/Hackathon/Aspire/01/Rev.01
+SiteReport AI — AI Construction Site Reporting Assistant
+PakAngels Generative & Agentic AI Training (Cohort 12 Mid-Term Hackathon)
+Audit Remediated Edition — Al Bidaar Technologies Report (19 Dec 2026)
 ================================================================================
-Core Product Principle (NEVER VIOLATE):
-  AI prepares and organizes the report; the responsible engineer remains
-  accountable. Missing values stay blank / "Not Reported" / "Needs Confirmation".
-  Every extracted fact carries provenance: [Source Transcript | User-Edited | Unconfirmed].
-  No report is final until a human reviews and approves it. This MVP does NOT
-  certify structural safety, quality, or make contractual decisions.
+Fixes implemented:
+  B01 (Critical): Content-hash approval invalidation on ANY edit/photo change;
+                  locks Final Approved PDF until re-approved; DRAFT watermark.
+  B02 (High):     Strict required header validation (trimmed, valid date) blocks
+                  Next on Project Details and blocks final Approval.
+  B03 (High):     High-contrast #122B3D navy sidebar (#FFFFFF inactive, #F97316
+                  active) and calm #F4F6F8 light theme with #16A34A success.
+  B04 (High):     Single shared navigation state, zero duplicate nav rows, one
+                  clear 5-step progress indicator synced everywhere.
+  B05 (Medium):   Consistent 25 MB audio upload limit in UI label, dropzone CSS,
+                  and backend validation before calling Whisper.
+  B06 (Medium):   English display normalization (e.g. "2 ghanta" / "2 ghantay" /
+                  "دو گھنٹے" -> "2 hours") while keeping verbatim source quotes.
+  B07 (Medium):   Stable activity IDs (ACT-001, ...) for photo linking and live
+                  recomputed unassigned/assigned counts on every interaction.
 
-Run locally with:
+Reliability & Features (F01-F07, API matrix):
+  - 100% Free-Tier stack: Streamlit Community Cloud Free + Groq Free-Tier
+    open-weight models (whisper-large-v3-turbo, openai/gpt-oss-120b/20b,
+    qwen/qwen3.8-27b) + automatic offline Rule-Based Fallback Extractor.
+  - Bounded exponential backoff with jitter & Retry-After header handling
+    for HTTP 429 and transient 5xx/timeouts; never retries 401/403/400/413.
+  - Double-submit guard, strict Pydantic v2 validation (non-negative numbers).
+  - Controlled provenance tags: Live AI (Groq) | Rule-Based Fallback | Preloaded Demo.
+  - F01 Report History (session + runtime temp cache + JSON archive import/export)
+  - F02 Non-binding photo-to-activity match suggestions (user must confirm)
+  - F03 Missing-fact clarification loop (max 3 rounds, Required vs Optional)
+  - F04 Explicit side-by-side Conflict Resolution blocking Approval until resolved
+  - F05 Dashboard insights with quantities grouped by unit & trend charts
+  - F06 Reliable voice record / stop / replay / delete / re-record / upload flow
+  - F07 Structured diagnostic event log (no secrets or raw audio ever logged)
+
+Run locally:
     streamlit run app.py
 ================================================================================
 """
 
-# ==============================================================================
-# 1. IMPORTS + PAGE CONFIG + CUSTOM CSS (COLOURFUL SAAS THEME + ANIMATIONS)
-# ==============================================================================
 from __future__ import annotations
 
 import csv
 import datetime as dt
+import hashlib
 import html
 import io
 import json
 import math
 import os
+import random
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -36,13 +61,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-import requests
 import streamlit as st
 from fpdf import FPDF
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field, ValidationError
 
-# Optional libraries with graceful fallbacks / Graceful imports takay app kabhi crash na ho
+# Optional local .env loading (never committed to GitHub)
 try:
     from dotenv import load_dotenv
 
@@ -50,6 +74,7 @@ try:
 except Exception:
     pass
 
+# Optional Groq SDK
 try:
     from groq import Groq
 
@@ -58,6 +83,7 @@ except Exception:
     Groq = None  # type: ignore
     GROQ_SDK_AVAILABLE = False
 
+# Optional in-browser mic recorder
 try:
     from streamlit_mic_recorder import mic_recorder
 
@@ -66,30 +92,7 @@ except Exception:
     mic_recorder = None
     MIC_RECORDER_AVAILABLE = False
 
-try:
-    from streamlit_lottie import st_lottie
-
-    LOTTIE_AVAILABLE = True
-except Exception:
-    st_lottie = None
-    LOTTIE_AVAILABLE = False
-
-try:
-    from streamlit_option_menu import option_menu
-
-    OPTION_MENU_AVAILABLE = True
-except Exception:
-    option_menu = None
-    OPTION_MENU_AVAILABLE = False
-
-try:
-    from streamlit_extras.metric_cards import style_metric_cards
-
-    EXTRAS_AVAILABLE = True
-except Exception:
-    style_metric_cards = None
-    EXTRAS_AVAILABLE = False
-
+# Optional HarfBuzz complex script shaping for Arabic/Urdu/Sindhi/Pashto PDF text
 try:
     import uharfbuzz  # noqa: F401
 
@@ -98,19 +101,26 @@ except Exception:
     HARFBUZZ_AVAILABLE = False
 
 
-# --- App Metadata & Configuration ---
-APP_TITLE = "AI Construction Site Reporting Assistant"
-APP_SUBTITLE = "Multilingual Voice + Site Photos → Validated Daily Progress Reports"
-PRD_DOC_REF = "PRD/Hackathon/Aspire/01/Rev.01"
+# ==============================================================================
+# 1. CONSTANTS, FREE-TIER MODELS, PALETTE & LANGUAGE REGISTRY
+# ==============================================================================
+BRAND_NAME = "SiteReport AI"
+APP_TAGLINE = "Multilingual Voice & Photos to Validated Daily Progress Reports"
 MAX_AUDIO_MB = 25
 MAX_AUDIO_BYTES = MAX_AUDIO_MB * 1024 * 1024
+MAX_IMAGE_MB = 10
+MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024
 ALLOWED_AUDIO_EXTS = ["mp3", "m4a", "wav", "webm", "ogg", "flac"]
 ALLOWED_IMAGE_EXTS = ["jpg", "jpeg", "png", "webp"]
 MAX_CLARIFICATION_ROUNDS = 3
+API_TIMEOUT_SEC = 35.0
+MAX_TRANSIENT_RETRIES = 2
+UNASSIGNED_ID = "UNASSIGNED"
+
 # 100% Free-Tier Groq Open-Weight / Active Models (No Credit Card Required)
 FREE_WHISPER_MODELS = [
     "whisper-large-v3-turbo",  # Fastest & lightest on free quota, multilingual
-    "whisper-large-v3",        # Highest accuracy, multilingual
+    "whisper-large-v3",        # Higher accuracy, multilingual
 ]
 FREE_LLM_MODELS = [
     "openai/gpt-oss-120b",     # Best quality free-tier open-weight model (JSON mode)
@@ -120,819 +130,560 @@ FREE_LLM_MODELS = [
 DEFAULT_WHISPER_MODEL = "whisper-large-v3-turbo"
 DEFAULT_LLM_MODEL = "openai/gpt-oss-120b"
 
-PROVENANCE_OPTIONS = ["Source Transcript", "User-Edited", "Unconfirmed"]
-APPROVAL_STATES = ["Draft", "Needs Clarification", "Reviewed", "Approved"]
-
-# Pakistan-Focused Language Registry (PRD Section 5.4)
-LANGUAGES: Dict[str, Dict[str, Any]] = {
-    "Auto-Detect": {
-        "flag": "🌐",
-        "native": "Auto",
-        "code": None,
-        "tier": "Auto",
-        "rtl": False,
-        "hint": "Whisper will detect spoken language automatically.",
-    },
-    "Urdu": {
-        "flag": "🇵🇰",
-        "native": "اردو",
-        "code": "ur",
-        "tier": "Tier 1",
-        "rtl": True,
-        "hint": "Primary test language (Urdu / اردو).",
-    },
-    "English": {
-        "flag": "🇬🇧",
-        "native": "English",
-        "code": "en",
-        "tier": "Tier 1",
-        "rtl": False,
-        "hint": "Primary test language (English).",
-    },
-    "Sindhi": {
-        "flag": "🇵🇰",
-        "native": "سنڌي",
-        "code": "sd",
-        "tier": "Tier 1",
-        "rtl": True,
-        "hint": "Primary test language (Sindhi / سنڌي). Review transcript carefully.",
-    },
-    "Punjabi": {
-        "flag": "🇵🇰",
-        "native": "پنجابی",
-        "code": "pa",
-        "tier": "Tier 1",
-        "rtl": True,
-        "hint": "Primary test language (Punjabi / پنجابی). Review transcript carefully.",
-    },
-    "Pashto": {
-        "flag": "🇵🇰",
-        "native": "پښتو",
-        "code": "ps",
-        "tier": "Tier 1",
-        "rtl": True,
-        "hint": "Primary test language (Pashto / پښتو). Review transcript carefully.",
-    },
-    "Saraiki": {
-        "flag": "🇵🇰",
-        "native": "سرائیکی",
-        "code": "ur",
-        "tier": "Tier 2 (Best-Effort)",
-        "rtl": True,
-        "hint": "Best-effort via closest language (Urdu). Verify transcript or type manually.",
-    },
-    "Balochi": {
-        "flag": "🇵🇰",
-        "native": "بلوچی",
-        "code": "ur",
-        "tier": "Tier 2 (Best-Effort)",
-        "rtl": True,
-        "hint": "Best-effort via closest language (Urdu). Verify transcript or type manually.",
-    },
-    "Hindko": {
-        "flag": "🇵🇰",
-        "native": "ہندکو",
-        "code": "pa",
-        "tier": "Tier 2 (Best-Effort)",
-        "rtl": True,
-        "hint": "Best-effort via closest language (Punjabi/Urdu). Verify transcript or type manually.",
-    },
-    "Brahui": {
-        "flag": "🇵🇰",
-        "native": "براہوئی",
-        "code": "ur",
-        "tier": "Tier 2 (Best-Effort)",
-        "rtl": True,
-        "hint": "Best-effort only. Typed fallback strongly recommended.",
-    },
-    "Kashmiri": {
-        "flag": "🇵🇰",
-        "native": "کٲشُر",
-        "code": "ur",
-        "tier": "Tier 2 (Best-Effort)",
-        "rtl": True,
-        "hint": "Best-effort only. Typed fallback strongly recommended.",
-    },
-    "Shina": {
-        "flag": "🇵🇰",
-        "native": "شینا",
-        "code": "ur",
-        "tier": "Tier 2 (Best-Effort)",
-        "rtl": True,
-        "hint": "Best-effort only. Typed fallback strongly recommended.",
-    },
-}
-
-# Small Construction Glossary for Normalization (Roman Urdu + Urdu + English)
-CONSTRUCTION_GLOSSARY: Dict[str, str] = {
-    "slab": "slab",
-    "سلیب": "slab",
-    "beam": "beam",
-    "بیم": "beam",
-    "column": "column",
-    "کالم": "column",
-    "shuttering": "shuttering",
-    "شٹرنگ": "shuttering",
-    "formwork": "shuttering",
-    "curing": "curing",
-    "کیورنگ": "curing",
-    "tarai": "curing",
-    "steel fixing": "steel fixing",
-    "sariya": "steel fixing",
-    "سریا": "steel fixing",
-    "rebar": "steel fixing",
-    "concrete": "concrete pouring",
-    "concrete pour": "concrete pouring",
-    "concrete hua": "concrete pouring",
-    "کنکریٹ": "concrete pouring",
-    "brickwork": "brickwork",
-    "chunaai": "brickwork",
-    "چنائی": "brickwork",
-    "masonry": "brickwork",
-    "plaster": "plaster",
-    "پلاسٹر": "plaster",
-    "excavation": "excavation",
-    "khudai": "excavation",
-    "کھدائی": "excavation",
-    "backfilling": "backfilling",
-    "bharai": "backfilling",
-    "pcc": "PCC",
-    "rcc": "RCC",
-    "cum": "m³",
-    "cubic meter": "m³",
-    "cubic meters": "m³",
-    "cubic metre": "m³",
-    "m3": "m³",
-    "cft": "cft",
-    "cubic feet": "cft",
-    "sqft": "sqft",
-    "square feet": "sqft",
-    "sqm": "m²",
-    "m2": "m²",
-    "square meter": "m²",
-    "mazdoor": "Labor / Mazdoor",
-    "mazdur": "Labor / Mazdoor",
-    "مزدور": "Labor / Mazdoor",
-    "workers": "Labor / Mazdoor",
-    "worker": "Labor / Mazdoor",
-    "labour": "Labor / Mazdoor",
-    "labor": "Labor / Mazdoor",
-    "mistri": "Mason / Mistri",
-    "مستری": "Mason / Mistri",
-    "mason": "Mason / Mistri",
-    "masons": "Mason / Mistri",
-    "thekedar": "Contractor / Thekedar",
-    "ٹھیکیدار": "Contractor / Thekedar",
-    "helper": "Helper",
-    "helpers": "Helper",
-    "carpenter": "Carpenter",
-    "bar bender": "Bar Bender",
-    "electrician": "Electrician",
-    "plumber": "Plumber",
-    "pump": "Concrete Pump",
-    "پمپ": "Concrete Pump",
-    "mixer": "Concrete Mixer",
-    "vibrator": "Concrete Vibrator",
-    "crane": "Crane",
-    "excavator": "Excavator",
-    "dumper": "Dumper Truck",
-    "jcb": "Backhoe / JCB",
-    "generator": "Generator",
-}
-
-NUMBER_WORDS: Dict[str, str] = {
-    "ek": "1",
-    "aik": "1",
-    "ایک": "1",
-    "do": "2",
-    "دو": "2",
-    "teen": "3",
-    "تین": "3",
-    "char": "4",
-    "chaar": "4",
-    "چار": "4",
-    "panch": "5",
-    "paanch": "5",
-    "پانچ": "5",
-    "chay": "6",
-    "چھ": "6",
-    "saat": "7",
-    "سات": "7",
-    "aath": "8",
-    "آٹھ": "8",
-    "nau": "9",
-    "نو": "9",
-    "das": "10",
-    "دس": "10",
-    "gyarah": "11",
-    "barah": "12",
-    "بارہ": "12",
-    "pandrah": "15",
-    "پندرہ": "15",
-    "bees": "20",
-    "بیس": "20",
-    "pachees": "25",
-    "پچیس": "25",
-    "tees": "30",
-    "تیس": "30",
-    "chalis": "40",
-    "چالیس": "40",
-    "pentalis": "45",
-    "پینتالیس": "45",
-    "pachas": "50",
-    "پچاس": "50",
-    "sau": "100",
-    "سو": "100",
-    "one": "1",
-    "two": "2",
-    "three": "3",
-    "four": "4",
-    "five": "5",
-    "six": "6",
-    "seven": "7",
-    "eight": "8",
-    "nine": "9",
-    "ten": "10",
-    "twelve": "12",
-    "twenty": "20",
-    "thirty": "30",
-    "forty": "40",
-    "fifty": "50",
-}
-
-# Lottie Animation URLs (Free public LottieFiles JSONs; safely falls back offline)
-LOTTIE_URLS = {
-    "transcribe": "https://assets9.lottiefiles.com/packages/lf20_uu0x8lqv.json",
-    "extract": "https://assets2.lottiefiles.com/packages/lf20_qp1q7mct.json",
-    "success": "https://assets4.lottiefiles.com/packages/lf20_jbrw3hcz.json",
-    "build": "https://assets10.lottiefiles.com/packages/lf20_w51pcehl.json",
-}
-
-# Navigation pages (Desktop Sidebar & Mobile Tabs share the exact same keys)
-NAV_ITEMS = [
-    "New Report",
+# Proposed 5-Screen Simplified Workflow + Sidebar Utilities (B04 single source of truth)
+WORKFLOW_STEPS = [
+    "Project Details",
     "Capture",
-    "Transcript & AI Draft",
-    "Review & Validate",
-    "DPR Preview & Export",
+    "AI Draft",
+    "Review",
+    "PDF Preview",
+]
+UTILITY_VIEWS = [
     "Dashboard",
+    "Report History",
+    "Settings",
 ]
-NAV_ICONS = [
-    "file-earmark-plus",
-    "mic-fill",
-    "cpu-fill",
-    "clipboard-check",
-    "file-earmark-pdf-fill",
-    "bar-chart-line-fill",
-]
+ALL_VIEWS = WORKFLOW_STEPS + UTILITY_VIEWS
 
-# --- Page Config (Must be the very first Streamlit command) ---
+PROVENANCE_OPTIONS = ["Source Transcript", "User-Edited", "Unconfirmed"]
+STATUS_OPTIONS = ["Completed", "In Progress", "Delayed", "Not Started", "Needs Confirmation"]
+
+# Pakistan-Focused Multilingual Support
+LANGUAGES: Dict[str, Dict[str, Any]] = {
+    "Auto-Detect": {"native": "Auto", "code": None, "tier": "Auto", "rtl": False, "hint": "Detects spoken language automatically."},
+    "Urdu": {"native": "اردو", "code": "ur", "tier": "Tier 1", "rtl": True, "hint": "Primary language (Urdu / Roman Urdu / mixed)."},
+    "English": {"native": "English", "code": "en", "tier": "Tier 1", "rtl": False, "hint": "Primary language (English)."},
+    "Sindhi": {"native": "سنڌي", "code": "sd", "tier": "Tier 1", "rtl": True, "hint": "Primary language — review transcript carefully."},
+    "Punjabi": {"native": "پنجابی", "code": "pa", "tier": "Tier 1", "rtl": True, "hint": "Primary language — review transcript carefully."},
+    "Pashto": {"native": "پښتو", "code": "ps", "tier": "Tier 1", "rtl": True, "hint": "Primary language — review transcript carefully."},
+    "Saraiki": {"native": "سرائیکی", "code": "ur", "tier": "Tier 2", "rtl": True, "hint": "Best-effort via Urdu. Verify transcript or type manually."},
+    "Balochi": {"native": "بلوچی", "code": "ur", "tier": "Tier 2", "rtl": True, "hint": "Best-effort via Urdu. Verify transcript or type manually."},
+    "Hindko": {"native": "ہندکو", "code": "pa", "tier": "Tier 2", "rtl": True, "hint": "Best-effort via Punjabi. Verify transcript or type manually."},
+    "Brahui": {"native": "براہوئی", "code": "ur", "tier": "Tier 2", "rtl": True, "hint": "Best-effort only. Typed fallback recommended."},
+    "Kashmiri": {"native": "کٲشُر", "code": "ur", "tier": "Tier 2", "rtl": True, "hint": "Best-effort only. Typed fallback recommended."},
+    "Shina": {"native": "شینا", "code": "ur", "tier": "Tier 2", "rtl": True, "hint": "Best-effort only. Typed fallback recommended."},
+}
+
+# Roman Urdu / Urdu Number Words -> Digits (used ONLY in normalized matching copy)
+NUMBER_WORDS: Dict[str, str] = {
+    "ek": "1", "aik": "1", "ایک": "1",
+    "do": "2", "دو": "2",
+    "teen": "3", "تین": "3",
+    "char": "4", "chaar": "4", "چار": "4",
+    "panch": "5", "paanch": "5", "پانچ": "5",
+    "chay": "6", "چھ": "6",
+    "saat": "7", "سات": "7",
+    "aath": "8", "آٹھ": "8",
+    "nau": "9", "نو": "9",
+    "das": "10", "دس": "10",
+    "gyarah": "11", "barah": "12", "بارہ": "12",
+    "pandrah": "15", "پندرہ": "15",
+    "bees": "20", "بیس": "20",
+    "pachees": "25", "پچیس": "25",
+    "tees": "30", "تیس": "30",
+    "chalis": "40", "چالیس": "40",
+    "pentalis": "45", "پینتالیس": "45",
+    "pachas": "50", "پچاس": "50",
+    "sau": "100", "سو": "100",
+    "first": "1st", "second": "2nd", "third": "3rd", "fourth": "4th", "fifth": "5th",
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "twelve": "12", "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50",
+}
+
+# Construction Terminology Glossary (for normalization + photo match suggestions)
+CONSTRUCTION_GLOSSARY: Dict[str, str] = {
+    "slab": "slab", "سلیب": "slab",
+    "beam": "beam", "بیم": "beam",
+    "column": "column", "کالم": "column",
+    "shuttering": "shuttering", "شٹرنگ": "shuttering", "formwork": "shuttering",
+    "curing": "curing", "کیورنگ": "curing", "tarai": "curing",
+    "steel fixing": "steel fixing", "sariya": "steel fixing", "سریا": "steel fixing", "rebar": "steel fixing",
+    "concrete": "concrete pouring", "کنکریٹ": "concrete pouring",
+    "brickwork": "brickwork", "chunaai": "brickwork", "چنائی": "brickwork", "masonry": "brickwork",
+    "plaster": "plastering", "پلاسٹر": "plastering",
+    "excavation": "excavation", "khudai": "excavation", "کھدائی": "excavation",
+    "backfilling": "backfilling", "bharai": "backfilling",
+    "pcc": "PCC", "rcc": "RCC",
+    "cum": "m³", "cubic meter": "m³", "m3": "m³", "cft": "cft", "sqft": "sqft", "sqm": "m²",
+    "mazdoor": "Laborer (Mazdoor)", "مزدور": "Laborer (Mazdoor)",
+    "mistri": "Mason (Mistri)", "مستری": "Mason (Mistri)",
+    "thekedar": "Contractor (Thekedar)", "ٹھیکیدار": "Contractor (Thekedar)",
+    "pump": "Concrete Pump", "پمپ": "Concrete Pump",
+    "mixer": "Concrete Mixer", "vibrator": "Concrete Vibrator",
+}
+
+# Runtime history cache path inside OS temp directory (keeps repo strictly 2 files!)
+HISTORY_CACHE_PATH = Path(tempfile.gettempdir()) / "sitereport_ai_history_v2.json"
+
+
+# ==============================================================================
+# 2. PAGE CONFIG & CALM HIGH-CONTRAST DESIGN SYSTEM (B03, B04, B05)
+# ==============================================================================
 st.set_page_config(
-    page_title=APP_TITLE,
+    page_title=f"{BRAND_NAME} — Daily Progress Reports",
     page_icon="🏗️",
     layout="wide",
-    initial_sidebar_state="auto",
+    initial_sidebar_state="expanded",
 )
 
 
-def inject_custom_css() -> None:
-    """Inject premium colourful theme, glassmorphism cards, RTL fonts, and mobile 360px CSS."""
+def inject_css() -> None:
+    """Apply calm, high-contrast UI theme: Navy #122B3D, Orange #F97316, Bg #F4F6F8, Green #16A34A."""
     st.markdown(
-        """
+        f"""
         <style>
-        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@500;600;700;800&family=Noto+Naskh+Arabic:wght@400;500;600;700&display=swap');
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Naskh+Arabic:wght@400;600;700&display=swap');
 
-        :root {
-            --primary: #FF6B35;
-            --primary-dark: #E05320;
-            --secondary: #004E89;
-            --accent: #00C853;
-            --warning: #FFB300;
-            --danger: #D32F2F;
-            --info: #0288D1;
-            --purple: #7B2CBF;
-            --teal: #00897B;
-            --pink: #E91E63;
-            --indigo: #3F51B5;
-            --navy: #0F2027;
-            --ink: #14213D;
-            --muted: #52607A;
-            --card-bg: rgba(255, 255, 255, 0.90);
-            --radius: 18px;
-            --shadow: 0 10px 30px rgba(15, 32, 39, 0.08);
-            --shadow-hover: 0 16px 40px rgba(0, 78, 137, 0.14);
-        }
+        :root {{
+            --navy: #122B3D;
+            --navy-soft: #1E3F57;
+            --orange: #F97316;
+            --orange-hover: #EA580C;
+            --bg: #F4F6F8;
+            --surface: #FFFFFF;
+            --border: #D5DEE7;
+            --text: #122B3D;
+            --muted: #4A5F72;
+            --success: #16A34A;
+            --success-bg: #DCFCE7;
+            --warn: #B45309;
+            --warn-bg: #FEF3C7;
+            --error: #B91C1C;
+            --error-bg: #FEE2E2;
+            --info: #0369A1;
+            --info-bg: #E0F2FE;
+        }}
 
-        /* Global light-gradient canvas with subtle warmth & readability */
-        .stApp {
-            background: linear-gradient(135deg, #FFF8E7 0%, #E0F7FA 48%, #FFF3E0 100%);
-            font-family: 'Inter', 'Segoe UI', sans-serif;
-            color: var(--ink);
+        /* Calm light background */
+        .stApp {{
+            background-color: var(--bg) !important;
+            font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+            color: var(--text);
             overflow-x: hidden;
-        }
-
-        html, body, [class*="css"] {
-            font-family: 'Inter', 'Segoe UI', sans-serif;
-        }
-
-        h1, h2, h3, h4 {
-            font-family: 'Poppins', 'Inter', sans-serif !important;
+        }}
+        html, body, [class*="css"] {{
+            font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+            color: var(--text);
+        }}
+        h1, h2, h3, h4 {{
             color: var(--navy) !important;
-            letter-spacing: -0.02em;
-        }
+            font-weight: 700 !important;
+            letter-spacing: -0.015em;
+        }}
+        .block-container {{
+            padding-top: 1.25rem !important;
+            padding-bottom: 3rem !important;
+            max-width: 1180px !important;
+        }}
 
-        /* Container spacing */
-        .block-container {
-            padding-top: 1.1rem !important;
-            padding-bottom: 5.5rem !important;
-            max-width: 1380px !important;
-        }
-
-        /* Animated Hero Gradient Banner */
-        @keyframes gradientShift {
-            0% { background-position: 0% 50%; }
-            50% { background-position: 100% 50%; }
-            100% { background-position: 0% 50%; }
-        }
-        @keyframes floatSlow {
-            0%, 100% { transform: translateY(0px) rotate(0deg); }
-            50% { transform: translateY(-9px) rotate(4deg); }
-        }
-        @keyframes fadeSlideUp {
-            from { opacity: 0; transform: translateY(14px); }
-            to { opacity: 1; transform: translateY(0px); }
-        }
-        @keyframes pulseDot {
-            0%, 100% { opacity: 1; transform: scale(1); }
-            50% { opacity: 0.35; transform: scale(1.3); }
-        }
-
-        .hero-banner {
-            position: relative;
-            overflow: hidden;
-            border-radius: 22px;
-            padding: 1.65rem 2rem;
-            margin-bottom: 1.15rem;
-            background: linear-gradient(120deg, #0F2027, #004E89, #1A659E, #FF6B35);
-            background-size: 260% 260%;
-            animation: gradientShift 11s ease infinite, fadeSlideUp 0.55s ease;
-            box-shadow: 0 18px 42px rgba(0, 78, 137, 0.24);
+        /* ===== B03 FIX: HIGH-CONTRAST NAVY SIDEBAR ===== */
+        section[data-testid="stSidebar"] {{
+            background-color: #122B3D !important;
+            border-right: 2px solid #0B1B27 !important;
+        }}
+        section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
+        section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
+        section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] span,
+        section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] li,
+        section[data-testid="stSidebar"] label,
+        section[data-testid="stSidebar"] .stCaption,
+        section[data-testid="stSidebar"] small {{
+            color: #F1F5F9 !important;
+        }}
+        section[data-testid="stSidebar"] hr {{
+            border-color: rgba(255, 255, 255, 0.22) !important;
+            margin: 0.8rem 0 !important;
+        }}
+        /* Inactive sidebar navigation buttons: crisp white text on navy */
+        section[data-testid="stSidebar"] .stButton > button {{
+            background-color: rgba(255, 255, 255, 0.08) !important;
             color: #FFFFFF !important;
-        }
-        .hero-banner h1 {
+            border: 1px solid rgba(255, 255, 255, 0.20) !important;
+            border-radius: 10px !important;
+            min-height: 44px !important;
+            text-align: left !important;
+            justify-content: flex-start !important;
+            font-weight: 600 !important;
+            font-size: 0.92rem !important;
+            box-shadow: none !important;
+            padding-left: 0.85rem !important;
+            transition: background-color 0.15s ease, border-color 0.15s ease !important;
+        }}
+        section[data-testid="stSidebar"] .stButton > button:hover {{
+            background-color: rgba(255, 255, 255, 0.18) !important;
+            border-color: rgba(255, 255, 255, 0.45) !important;
             color: #FFFFFF !important;
-            margin: 0.15rem 0 0.35rem 0 !important;
-            font-size: clamp(1.35rem, 2.7vw, 2.15rem) !important;
-            font-weight: 800 !important;
-            line-height: 1.18 !important;
-        }
-        .hero-subtitle {
-            color: rgba(255, 255, 255, 0.92);
-            font-size: clamp(0.9rem, 1.5vw, 1.05rem);
-            margin: 0;
-            font-weight: 500;
-        }
-        .hero-meta-row {
+        }}
+        section[data-testid="stSidebar"] .stButton > button:focus-visible {{
+            outline: 2px solid #F97316 !important;
+            outline-offset: 2px !important;
+        }}
+        /* Active sidebar button (primary): solid Orange #F97316 with white text */
+        section[data-testid="stSidebar"] .stButton > button[kind="primary"] {{
+            background-color: #F97316 !important;
+            border-color: #F97316 !important;
+            color: #FFFFFF !important;
+            font-weight: 700 !important;
+        }}
+        section[data-testid="stSidebar"] .stButton > button[kind="primary"]:hover {{
+            background-color: #EA580C !important;
+            border-color: #EA580C !important;
+        }}
+        /* Sidebar text inputs / selects keep crisp dark text on white */
+        section[data-testid="stSidebar"] input,
+        section[data-testid="stSidebar"] select {{
+            color: #122B3D !important;
+            background-color: #FFFFFF !important;
+        }}
+        /* Sidebar collapse toggle button visible */
+        button[data-testid="stSidebarCollapseButton"],
+        button[data-testid="stExpandSidebarButton"] {{
+            color: #122B3D !important;
+        }}
+
+        /* Main area touch-friendly buttons */
+        .stButton > button, .stDownloadButton > button {{
+            min-height: 46px !important;
+            border-radius: 10px !important;
+            font-weight: 600 !important;
+            font-size: 0.94rem !important;
+            transition: background-color 0.15s ease, transform 0.1s ease !important;
+        }}
+        .stButton > button[kind="primary"],
+        .stDownloadButton > button[kind="primary"] {{
+            background-color: var(--orange) !important;
+            border: 1px solid var(--orange) !important;
+            color: #FFFFFF !important;
+        }}
+        .stButton > button[kind="primary"]:hover,
+        .stDownloadButton > button[kind="primary"]:hover {{
+            background-color: var(--orange-hover) !important;
+            border-color: var(--orange-hover) !important;
+        }}
+        .stButton > button[kind="secondary"] {{
+            background-color: #FFFFFF !important;
+            border: 1.5px solid var(--border) !important;
+            color: var(--navy) !important;
+        }}
+        .stButton > button[kind="secondary"]:hover {{
+            background-color: #F1F5F9 !important;
+            border-color: var(--navy) !important;
+        }}
+        .stButton > button:disabled {{
+            background-color: #E2E8F0 !important;
+            border: 1px solid #CBD5E1 !important;
+            color: #64748B !important;
+            cursor: not-allowed !important;
+        }}
+
+        /* Clean Inputs */
+        .stTextInput input, .stTextArea textarea, .stDateInput input, .stNumberInput input {{
+            background-color: #FFFFFF !important;
+            color: #122B3D !important;
+            border: 1px solid #CBD5E1 !important;
+            border-radius: 9px !important;
+            font-size: 0.95rem !important;
+        }}
+        .stTextInput input:focus, .stTextArea textarea:focus {{
+            border-color: var(--orange) !important;
+            box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.18) !important;
+        }}
+
+        /* ===== B05 FIX: HIDE MISLEADING DEFAULT 200MB UPLOADER TEXT ===== */
+        .audio-uploader-wrap [data-testid="stFileUploaderDropzoneInstructions"] small {{
+            font-size: 0 !important;
+            line-height: 0 !important;
+        }}
+        .audio-uploader-wrap [data-testid="stFileUploaderDropzoneInstructions"] small::after {{
+            content: "Max {MAX_AUDIO_MB} MB per audio file • MP3, M4A, WAV, WEBM, OGG, FLAC";
+            font-size: 0.78rem !important;
+            line-height: 1.3 !important;
+            color: #4A5F72 !important;
+            display: block;
+        }}
+        .photo-uploader-wrap [data-testid="stFileUploaderDropzoneInstructions"] small {{
+            font-size: 0 !important;
+            line-height: 0 !important;
+        }}
+        .photo-uploader-wrap [data-testid="stFileUploaderDropzoneInstructions"] small::after {{
+            content: "Max {MAX_IMAGE_MB} MB per image • JPG, PNG, WEBP";
+            font-size: 0.78rem !important;
+            line-height: 1.3 !important;
+            color: #4A5F72 !important;
+            display: block;
+        }}
+
+        /* Top Clean Brand Header */
+        .app-header {{
+            background-color: #FFFFFF;
+            border: 1px solid var(--border);
+            border-left: 5px solid var(--navy);
+            border-radius: 12px;
+            padding: 1rem 1.3rem;
+            margin-bottom: 0.9rem;
             display: flex;
             flex-wrap: wrap;
-            gap: 0.5rem;
-            margin-top: 0.85rem;
+            justify-content: space-between;
             align-items: center;
-        }
-        .hero-chip {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.35rem;
-            padding: 0.28rem 0.72rem;
-            border-radius: 999px;
-            background: rgba(255, 255, 255, 0.16);
-            backdrop-filter: blur(8px);
-            border: 1px solid rgba(255, 255, 255, 0.24);
-            color: #FFFFFF;
-            font-size: 0.78rem;
-            font-weight: 600;
-        }
-        .floating-icons {
-            position: absolute;
-            right: 1.5rem;
-            top: 50%;
-            transform: translateY(-50%);
-            display: flex;
-            gap: 0.85rem;
-            font-size: 2.3rem;
-            opacity: 0.22;
-            pointer-events: none;
-        }
-        .floating-icon-1 { animation: floatSlow 4.2s ease-in-out infinite; }
-        .floating-icon-2 { animation: floatSlow 5.1s ease-in-out infinite 0.7s; }
-        .floating-icon-3 { animation: floatSlow 4.6s ease-in-out infinite 1.3s; }
+            gap: 0.75rem;
+        }}
+        .app-brand {{
+            font-size: 1.35rem;
+            font-weight: 800;
+            color: var(--navy);
+            line-height: 1.2;
+        }}
+        .app-sub {{
+            font-size: 0.86rem;
+            color: var(--muted);
+            margin-top: 0.15rem;
+        }}
 
-        /* Principle / Accountability Disclaimer Strip */
-        .principle-strip {
-            background: rgba(255, 255, 255, 0.92);
-            border-left: 5px solid #004E89;
-            border-radius: 14px;
-            padding: 0.72rem 1rem;
-            margin-bottom: 1rem;
-            box-shadow: 0 6px 20px rgba(0, 78, 137, 0.06);
-            font-size: 0.88rem;
-            color: #1B2A4A;
-        }
-
-        /* Glassmorphism Cards with Hover Lift */
-        .glass-card {
-            background: var(--card-bg);
-            backdrop-filter: blur(12px);
-            border-radius: var(--radius);
-            padding: 1.15rem 1.3rem;
-            margin-bottom: 0.95rem;
-            box-shadow: var(--shadow);
-            border: 1px solid rgba(255, 255, 255, 0.85);
-            transition: transform 0.2s ease, box-shadow 0.2s ease;
-            animation: fadeSlideUp 0.4s ease;
-            color: var(--ink);
-        }
-        .glass-card:hover {
-            transform: translateY(-2px);
-            box-shadow: var(--shadow-hover);
-        }
-
-        /* Colour-Coded DPR Section Cards */
-        .sec-card { border-left: 6px solid var(--primary); }
-        .sec-progress { border-left-color: #FF6B35 !important; }
-        .sec-manpower { border-left-color: #004E89 !important; }
-        .sec-equipment { border-left-color: #7B2CBF !important; }
-        .sec-materials { border-left-color: #00897B !important; }
-        .sec-delays { border-left-color: #D32F2F !important; }
-        .sec-safety { border-left-color: #00C853 !important; }
-        .sec-photos { border-left-color: #E91E63 !important; }
-        .sec-plan { border-left-color: #3F51B5 !important; }
-        .sec-header { border-left-color: #0F2027 !important; }
-        .sec-weather { border-left-color: #0288D1 !important; }
-        .sec-signoff { border-left-color: #2E7D32 !important; }
-        .sec-appendix { border-left-color: #607D8B !important; }
-
-        .sec-title {
-            font-family: 'Poppins', sans-serif;
-            font-weight: 700;
-            font-size: 1.05rem;
-            color: #0F2027;
-            margin-bottom: 0.35rem;
-            display: flex;
-            align-items: center;
-            gap: 0.45rem;
-        }
-
-        /* Animated Workflow Stepper */
-        .stepper-wrap {
+        /* Single Clean 5-Step Progress Indicator (B04) */
+        .step-track {{
             display: grid;
-            grid-template-columns: repeat(6, 1fr);
+            grid-template-columns: repeat(5, 1fr);
             gap: 0.45rem;
-            margin: 0.7rem 0 1.05rem 0;
-        }
-        .step-pill {
+            margin: 0.4rem 0 1.1rem 0;
+        }}
+        .step-node {{
+            background: #FFFFFF;
+            border: 1.5px solid var(--border);
+            border-radius: 10px;
+            padding: 0.52rem 0.35rem;
             text-align: center;
-            padding: 0.52rem 0.3rem;
-            border-radius: 12px;
-            font-size: 0.76rem;
+            font-size: 0.8rem;
+            font-weight: 600;
+            color: var(--muted);
+        }}
+        .step-node.done {{
+            background: var(--success-bg);
+            border-color: var(--success);
+            color: #14532D;
+        }}
+        .step-node.active {{
+            background: var(--navy);
+            border-color: var(--navy);
+            color: #FFFFFF;
             font-weight: 700;
-            background: rgba(255, 255, 255, 0.78);
-            color: #52607A;
-            border: 1.5px solid #D9E2EC;
-            transition: all 0.2s ease;
-        }
-        .step-pill.done {
-            background: linear-gradient(135deg, #00C853, #009624);
-            color: #FFFFFF;
-            border-color: transparent;
-            box-shadow: 0 4px 12px rgba(0, 200, 83, 0.25);
-        }
-        .step-pill.active {
-            background: linear-gradient(135deg, #FF6B35, #FF8E53);
-            color: #FFFFFF;
-            border-color: transparent;
-            box-shadow: 0 4px 14px rgba(255, 107, 53, 0.32);
-        }
+        }}
 
-        /* Status & Provenance Badges */
-        .badge {
+        /* Cards & Section Containers */
+        .card {{
+            background: #FFFFFF;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 1.1rem 1.25rem;
+            margin-bottom: 0.9rem;
+            box-shadow: 0 2px 8px rgba(18, 43, 61, 0.04);
+        }}
+        .card-title {{
+            font-size: 1.02rem;
+            font-weight: 700;
+            color: var(--navy);
+            margin-bottom: 0.45rem;
+        }}
+        .field-err {{
+            color: var(--error);
+            font-size: 0.82rem;
+            font-weight: 600;
+            margin: -0.55rem 0 0.55rem 0;
+        }}
+
+        /* Badges */
+        .badge {{
             display: inline-flex;
             align-items: center;
             gap: 0.3rem;
-            padding: 0.22rem 0.65rem;
+            padding: 0.22rem 0.62rem;
             border-radius: 999px;
             font-size: 0.75rem;
             font-weight: 700;
             white-space: nowrap;
-        }
-        .badge-draft { background: #E3F2FD; color: #004E89; border: 1px solid #90CAF9; }
-        .badge-clarify { background: #FFF8E1; color: #B26A00; border: 1px solid #FFE082; }
-        .badge-reviewed { background: #EDE7F6; color: #4A148C; border: 1px solid #B39DDB; }
-        .badge-approved { background: #E8F5E9; color: #1B5E20; border: 1px solid #81C784; }
-        .badge-source { background: #E0F2F1; color: #004D40; border: 1px solid #80CBC4; }
-        .badge-edited { background: #E8EAF6; color: #1A237E; border: 1px solid #9FA8DA; }
-        .badge-unconfirmed { background: #FFF3E0; color: #E65100; border: 1px solid #FFCC80; }
-        .badge-conflict { background: #FFEBEE; color: #B71C1C; border: 1px solid #EF9A9A; }
-        .badge-live { background: #FFEBEE; color: #C62828; border: 1px solid #EF9A9A; }
-        .live-dot {
-            width: 8px; height: 8px; border-radius: 50%;
-            background: #D32F2F; display: inline-block;
-            animation: pulseDot 1.2s infinite;
-        }
-        .proc-dot {
-            width: 8px; height: 8px; border-radius: 50%;
-            background: #0288D1; display: inline-block;
-            animation: pulseDot 1s infinite;
-        }
+        }}
+        .b-draft {{ background: #E2E8F0; color: #1E293B; border: 1px solid #CBD5E1; }}
+        .b-clarify {{ background: var(--warn-bg); color: #92400E; border: 1px solid #FCD34D; }}
+        .b-approved {{ background: var(--success-bg); color: #14532D; border: 1px solid #86EFAC; }}
+        .b-error {{ background: var(--error-bg); color: var(--error); border: 1px solid #FCA5A5; }}
+        .b-info {{ background: var(--info-bg); color: var(--info); border: 1px solid #7DD3FC; }}
+        .b-live {{ background: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }}
+        .b-fallback {{ background: #FEF3C7; color: #92400E; border: 1px solid #FCD34D; }}
+        .b-demo {{ background: #E0E7FF; color: #3730A3; border: 1px solid #A5B4FC; }}
 
-        /* Flag Cards */
-        .flag-card {
-            border-radius: 13px;
-            padding: 0.78rem 1rem;
-            margin-bottom: 0.6rem;
-            font-size: 0.88rem;
+        /* Flag Banners */
+        .flag-box {{
+            border-radius: 9px;
+            padding: 0.68rem 0.9rem;
+            margin-bottom: 0.5rem;
+            font-size: 0.87rem;
             line-height: 1.45;
-            color: #1A202C;
-        }
-        .flag-error { background: #FFEBEE; border-left: 5px solid #D32F2F; }
-        .flag-warning { background: #FFF8E1; border-left: 5px solid #FFB300; }
-        .flag-info { background: #E1F5FE; border-left: 5px solid #0288D1; }
+            color: #122B3D;
+        }}
+        .flag-error {{ background: var(--error-bg); border-left: 4px solid #DC2626; }}
+        .flag-warning {{ background: var(--warn-bg); border-left: 4px solid #D97706; }}
+        .flag-info {{ background: var(--info-bg); border-left: 4px solid #0284C7; }}
 
-        /* KPI Cards */
-        .kpi-grid {
+        /* KPI Grid */
+        .kpi-row {{
             display: grid;
             grid-template-columns: repeat(4, 1fr);
-            gap: 0.85rem;
+            gap: 0.75rem;
             margin-bottom: 1rem;
-        }
-        .kpi-card {
-            border-radius: 18px;
-            padding: 1.05rem 1.15rem;
-            color: #FFFFFF;
-            box-shadow: 0 10px 24px rgba(15, 32, 39, 0.12);
-            animation: fadeSlideUp 0.45s ease;
-            transition: transform 0.2s ease;
-        }
-        .kpi-card:hover { transform: translateY(-3px); }
-        .kpi-orange { background: linear-gradient(135deg, #FF6B35, #F7931E); }
-        .kpi-blue { background: linear-gradient(135deg, #004E89, #0288D1); }
-        .kpi-red { background: linear-gradient(135deg, #D32F2F, #E53935); }
-        .kpi-teal { background: linear-gradient(135deg, #00897B, #00C853); }
-        .kpi-label { font-size: 0.8rem; font-weight: 600; opacity: 0.92; }
-        .kpi-value { font-family: 'Poppins', sans-serif; font-size: 2rem; font-weight: 800; line-height: 1.15; margin-top: 0.2rem; }
-        .kpi-sub { font-size: 0.74rem; opacity: 0.88; margin-top: 0.18rem; }
+        }}
+        .kpi-box {{
+            background: #FFFFFF;
+            border: 1px solid var(--border);
+            border-top: 4px solid var(--navy);
+            border-radius: 12px;
+            padding: 0.9rem 1rem;
+        }}
+        .kpi-box.orange {{ border-top-color: var(--orange); }}
+        .kpi-box.green {{ border-top-color: var(--success); }}
+        .kpi-box.red {{ border-top-color: #DC2626; }}
+        .kpi-lbl {{ font-size: 0.77rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }}
+        .kpi-val {{ font-size: 1.85rem; font-weight: 800; color: var(--navy); line-height: 1.15; margin-top: 0.15rem; }}
+        .kpi-sub {{ font-size: 0.76rem; color: var(--muted); margin-top: 0.12rem; }}
 
-        /* RTL & Multilingual Typography */
-        .rtl-box {
+        /* RTL & Quotes */
+        .rtl-quote {{
             direction: rtl;
             unicode-bidi: isolate;
             text-align: right;
-            font-family: 'Noto Naskh Arabic', 'Segoe UI', Tahoma, Arial, sans-serif;
-            font-size: 1.06rem;
-            line-height: 1.85;
+            font-family: 'Noto Naskh Arabic', Tahoma, Arial, sans-serif;
+            font-size: 1rem;
+            line-height: 1.75;
             background: #F8FAFC;
-            border-right: 4px solid #004E89;
-            padding: 0.72rem 0.95rem;
-            border-radius: 10px;
-            color: #0F2027;
-        }
-        .ltr-quote {
-            font-size: 0.9rem;
-            background: #F8FAFC;
-            border-left: 4px solid #00897B;
-            padding: 0.62rem 0.85rem;
-            border-radius: 10px;
-            color: #14213D;
-        }
-        .quote-inline {
-            font-family: 'Noto Naskh Arabic', 'Inter', sans-serif;
+            border-right: 3px solid var(--navy);
+            padding: 0.5rem 0.75rem;
+            border-radius: 7px;
+            color: #122B3D;
+        }}
+        .ltr-quote {{
             font-size: 0.88rem;
-            color: #37474F;
+            background: #F8FAFC;
+            border-left: 3px solid var(--navy);
+            padding: 0.45rem 0.75rem;
+            border-radius: 7px;
+            color: #1E293B;
+        }}
+        .quote-chip {{
+            font-family: 'Noto Naskh Arabic', 'Inter', sans-serif;
+            font-size: 0.84rem;
             background: #F1F5F9;
-            padding: 0.16rem 0.45rem;
-            border-radius: 6px;
-        }
+            padding: 0.12rem 0.4rem;
+            border-radius: 5px;
+            color: #334155;
+        }}
 
-        /* Sidebar polish */
-        section[data-testid="stSidebar"] {
-            background: linear-gradient(180deg, #0F2027 0%, #1B3A4B 55%, #004E89 100%) !important;
-        }
-        section[data-testid="stSidebar"] * {
-            color: #F8FAFC;
-        }
-        section[data-testid="stSidebar"] input,
-        section[data-testid="stSidebar"] select,
-        section[data-testid="stSidebar"] textarea {
-            color: #0F2027 !important;
-        }
-        section[data-testid="stSidebar"] .stSelectbox div[data-baseweb="select"] span {
-            color: #0F2027 !important;
-        }
-        section[data-testid="stSidebar"] button {
-            color: #FFFFFF !important;
-        }
-        section[data-testid="stSidebar"] .stDownloadButton button {
-            color: #FFFFFF !important;
-        }
-
-        /* Touch-friendly Gradient Buttons (min 48px height) */
-        .stButton > button, .stDownloadButton > button {
-            min-height: 48px !important;
-            border-radius: 13px !important;
-            font-weight: 700 !important;
-            font-family: 'Poppins', 'Inter', sans-serif !important;
-            transition: transform 0.15s ease, box-shadow 0.15s ease !important;
-            border: none !important;
-            box-shadow: 0 6px 16px rgba(15, 32, 39, 0.10) !important;
-        }
-        .stButton > button[kind="primary"] {
-            background: linear-gradient(135deg, #FF6B35, #E05320) !important;
-            color: #FFFFFF !important;
-        }
-        .stButton > button[kind="secondary"], .stDownloadButton > button {
-            background: linear-gradient(135deg, #004E89, #0288D1) !important;
-            color: #FFFFFF !important;
-        }
-        .stButton > button:hover, .stDownloadButton > button:hover {
-            transform: translateY(-2px) !important;
-            box-shadow: 0 10px 24px rgba(0, 78, 137, 0.22) !important;
-        }
-
-        /* Tabs polish */
-        div[data-baseweb="tab-list"] {
-            gap: 0.4rem;
-            flex-wrap: wrap;
-        }
-        button[data-baseweb="tab"] {
-            border-radius: 12px !important;
-            padding: 0.55rem 0.9rem !important;
-            font-weight: 600 !important;
-            background: rgba(255, 255, 255, 0.78) !important;
-            border: 1px solid #D9E2EC !important;
-            color: #14213D !important;
-            min-height: 44px !important;
-        }
-        button[data-baseweb="tab"][aria-selected="true"] {
-            background: linear-gradient(135deg, #FF6B35, #FF8E53) !important;
-            color: #FFFFFF !important;
-            border-color: transparent !important;
-        }
-
-        /* Inputs & textareas crisp readability */
-        .stTextInput input, .stTextArea textarea, .stDateInput input, .stSelectbox div[data-baseweb="select"] {
-            border-radius: 12px !important;
-            background-color: #FFFFFF !important;
-            color: #0F2027 !important;
-            font-size: 15.5px !important;
-        }
-
-        /* Clean DPR preview table */
-        .dpr-table-wrap {
-            width: 100%;
-            overflow-x: auto;
-            -webkit-overflow-scrolling: touch;
-        }
-        table.dpr-table {
+        /* DPR Preview Tables */
+        .tbl-wrap {{ width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }}
+        table.dpr-tbl {{
             width: 100%;
             border-collapse: collapse;
-            font-size: 0.88rem;
+            font-size: 0.87rem;
             background: #FFFFFF;
-            border-radius: 10px;
-            overflow: hidden;
-        }
-        table.dpr-table th {
-            background: #0F2027;
+        }}
+        table.dpr-tbl th {{
+            background: var(--navy);
             color: #FFFFFF;
             text-align: left;
-            padding: 0.55rem 0.65rem;
+            padding: 0.52rem 0.65rem;
             font-weight: 600;
             white-space: nowrap;
-        }
-        table.dpr-table td {
+        }}
+        table.dpr-tbl td {{
             border-bottom: 1px solid #E2E8F0;
             padding: 0.5rem 0.65rem;
             vertical-align: top;
-            color: #1A202C;
-        }
-        table.dpr-table tr:nth-child(even) td {
-            background: #F8FAFC;
-        }
+            color: #122B3D;
+        }}
+        table.dpr-tbl tr:nth-child(even) td {{ background: #F8FAFC; }}
 
-        /* Responsive Mobile 360px Support (FR-19) */
-        @media (max-width: 768px) {
-            .block-container {
-                padding-left: 0.75rem !important;
-                padding-right: 0.75rem !important;
-                padding-top: 0.65rem !important;
-                padding-bottom: 5rem !important;
-            }
-            .hero-banner {
-                padding: 1.15rem 1.05rem;
-                border-radius: 16px;
-            }
-            .floating-icons { display: none; }
-            .stepper-wrap {
+        /* Disclaimer bar */
+        .disclaimer-bar {{
+            background: #FFFFFF;
+            border: 1px solid var(--border);
+            border-left: 4px solid var(--orange);
+            border-radius: 9px;
+            padding: 0.55rem 0.85rem;
+            font-size: 0.82rem;
+            color: var(--muted);
+            margin-bottom: 0.9rem;
+        }}
+
+        /* Mobile responsive rules (360px+) */
+        @media (max-width: 768px) {{
+            .block-container {{
+                padding-left: 0.7rem !important;
+                padding-right: 0.7rem !important;
+                padding-top: 0.75rem !important;
+            }}
+            .step-track {{
                 grid-template-columns: repeat(3, 1fr);
                 gap: 0.35rem;
-            }
-            .kpi-grid {
+            }}
+            .kpi-row {{
                 grid-template-columns: repeat(2, 1fr);
-                gap: 0.6rem;
-            }
-            .kpi-value { font-size: 1.55rem; }
-            .glass-card {
-                padding: 0.9rem 0.9rem;
-                border-radius: 14px;
-            }
-            .stButton > button, .stDownloadButton > button {
-                width: 100% !important;
-                min-height: 50px !important;
-            }
-            div[data-testid="stHorizontalBlock"] {
-                flex-wrap: wrap !important;
-            }
-        }
-        @media (max-width: 420px) {
-            .stepper-wrap {
-                grid-template-columns: repeat(2, 1fr);
-            }
-            .step-pill { font-size: 0.7rem; padding: 0.42rem 0.25rem; }
-            .hero-chip { font-size: 0.7rem; padding: 0.22rem 0.55rem; }
-        }
-
-        /* Mobile Sticky Bottom Quick-Action Bar */
-        .mobile-sticky-note {
-            display: none;
-        }
-        @media (max-width: 768px) {
-            .mobile-sticky-note {
-                display: block;
-                position: fixed;
-                bottom: 0; left: 0; right: 0;
-                z-index: 999;
-                background: rgba(15, 32, 39, 0.95);
-                color: #FFFFFF;
-                text-align: center;
-                padding: 0.55rem 0.8rem;
-                font-size: 0.8rem;
-                font-weight: 600;
-                border-top: 2px solid #FF6B35;
-                backdrop-filter: blur(8px);
-            }
-        }
-
-        /* Hide default footer clutter cleanly */
-        footer { visibility: hidden; }
+                gap: 0.55rem;
+            }}
+            .step-node {{ font-size: 0.72rem; padding: 0.42rem 0.2rem; }}
+            .stButton > button, .stDownloadButton > button {{ width: 100% !important; min-height: 48px !important; }}
+            div[data-testid="stHorizontalBlock"] {{ flex-wrap: wrap !important; }}
+        }}
+        @media (max-width: 420px) {{
+            .step-track {{ grid-template-columns: repeat(2, 1fr); }}
+            .kpi-val {{ font-size: 1.45rem; }}
+        }}
+        footer {{ visibility: hidden; }}
         </style>
         """,
         unsafe_allow_html=True,
     )
 
 
-inject_custom_css()
+inject_css()
 
 
 # ==============================================================================
-# 2. PYDANTIC SCHEMAS FOR STRICT LLM JSON VALIDATION
+# 3. PYDANTIC SCHEMAS (Strict Non-Negative Validation, API Reliability)
 # ==============================================================================
 class ActivityItem(BaseModel):
+    id: Optional[str] = None
     activity: Optional[str] = None
     location: Optional[str] = None
-    quantity: Optional[float] = None
+    quantity: Optional[float] = Field(default=None, ge=0)
+    planned_quantity: Optional[float] = Field(default=None, ge=0)
     unit: Optional[str] = None
     status: Optional[str] = "Needs Confirmation"
     remarks: Optional[str] = None
     evidence_quote: Optional[str] = None
     provenance: str = "Source Transcript"
-    category: str = "activity"
 
 
 class ManpowerItem(BaseModel):
     trade: Optional[str] = None
-    headcount: Optional[int] = None
+    headcount: Optional[int] = Field(default=None, ge=0)
     shift: Optional[str] = None
     evidence_quote: Optional[str] = None
     provenance: str = "Source Transcript"
-    category: str = "resource"
 
 
 class EquipmentItem(BaseModel):
     type: Optional[str] = None
-    count: Optional[int] = None
+    count: Optional[int] = Field(default=None, ge=0)
     hours: Optional[str] = None
     status: Optional[str] = None
     evidence_quote: Optional[str] = None
     provenance: str = "Source Transcript"
-    category: str = "resource"
 
 
 class MaterialItem(BaseModel):
     material: Optional[str] = None
-    quantity: Optional[float] = None
+    quantity: Optional[float] = Field(default=None, ge=0)
     unit: Optional[str] = None
     evidence_quote: Optional[str] = None
     provenance: str = "Source Transcript"
-    category: str = "resource"
 
 
 class DelayItem(BaseModel):
@@ -943,7 +694,6 @@ class DelayItem(BaseModel):
     follow_up: Optional[str] = None
     evidence_quote: Optional[str] = None
     provenance: str = "Source Transcript"
-    category: str = "delay"
 
 
 class IssueItem(BaseModel):
@@ -955,7 +705,6 @@ class IssueItem(BaseModel):
     responsible: Optional[str] = None
     evidence_quote: Optional[str] = None
     provenance: str = "Source Transcript"
-    category: str = "issue"
 
 
 class NextStepItem(BaseModel):
@@ -963,7 +712,6 @@ class NextStepItem(BaseModel):
     dependency: Optional[str] = None
     evidence_quote: Optional[str] = None
     provenance: str = "Source Transcript"
-    category: str = "next-step"
 
 
 class ConflictItem(BaseModel):
@@ -988,10 +736,9 @@ class DPRDraftSchema(BaseModel):
 
 
 # ==============================================================================
-# 3. SESSION STATE INITIALIZATION (Auto-save across reruns)
+# 4. HISTORY PERSISTENCE (F01) & SESSION STATE INITIALIZATION
 # ==============================================================================
 def make_report_no(report_date: dt.date, seq: int = 1) -> str:
-    """Auto-generate unique DPR reference number e.g. DPR-2026-12-19-001."""
     return f"DPR-{report_date.strftime('%Y-%m-%d')}-{seq:03d}"
 
 
@@ -1009,11 +756,33 @@ def empty_dpr_data() -> Dict[str, Any]:
     }
 
 
+def load_history_from_disk() -> List[Dict[str, Any]]:
+    """F01: Load report history from runtime temp cache safely (no extra repo files)."""
+    try:
+        if HISTORY_CACHE_PATH.is_file():
+            raw = json.loads(HISTORY_CACHE_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return raw
+    except Exception:
+        pass
+    return []
+
+
+def save_history_to_disk(records: List[Dict[str, Any]]) -> None:
+    """F01: Persist report snapshots (metadata + JSON draft, NO raw audio/secrets)."""
+    try:
+        HISTORY_CACHE_PATH.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def init_session_state() -> None:
-    """Initialize all session state variables cleanly so report never disappears on rerun."""
     today = dt.date.today()
     defaults: Dict[str, Any] = {
-        "nav_page": "New Report",
+        # Single source of truth for navigation (B04)
+        "current_screen": "Project Details",
+        "show_header_errors": False,
+        # Project header
         "project_meta": {
             "project_name": "",
             "site_location": "",
@@ -1023,65 +792,211 @@ def init_session_state() -> None:
             "reviewed_by": "",
             "weather": "",
         },
+        # Language & Free-tier models
         "selected_language": "Auto-Detect",
-        "detected_language": "Not detected yet",
-        "transcript_confidence": None,  # None means not supplied by API
+        "detected_language": "Not detected",
+        "transcript_confidence": None,
         "whisper_model": DEFAULT_WHISPER_MODEL,
         "llm_model": DEFAULT_LLM_MODEL,
         "available_whisper_models": list(FREE_WHISPER_MODELS),
         "available_llm_models": list(FREE_LLM_MODELS),
-        "model_used_last": "",
+        "groq_api_key_input": "",
+        # Audio & transcript
         "audio_bytes": None,
         "audio_filename": "",
-        "audio_source": "",  # "upload" | "recorded" | "demo"
-        "audio_error": None,
+        "audio_source": "",
+        "mic_reset_counter": 0,
         "original_transcript": "",
         "corrected_transcript": "",
         "normalized_transcript": "",
-        "transcription_mode": "",  # "groq" | "manual" | "demo"
-        "extraction_mode": "",  # "groq" | "fallback" | "demo"
+        # Controlled provenance source mode: "" | "live_ai" | "fallback" | "demo"
+        "data_origin": "",
+        "model_used_last": "",
         "last_api_error": None,
-        "photos": [],  # list of dicts: {id, filename, bytes, ext, caption, activity_ref, capture_date, is_demo}
+        "is_processing": False,
+        # Structured DPR data & stable ID counter
+        "activity_seq": 1,
         "dpr_data": empty_dpr_data(),
+        "photos": [],  # {id, filename, bytes, ext, caption, activity_id, capture_date, is_demo}
         "validation_flags": [],
         "clarification_round": 0,
-        "clarification_history": [],  # list of {round, q_list, answers}
+        "clarification_history": [],
+        # Approval & immutable content hash (B01 CRITICAL FIX)
         "approval_status": "Draft",
         "approval_timestamp": "",
+        "approved_fingerprint": "",
+        "revision_no": 1,
         "reviewer_comments": "",
-        "is_demo_loaded": False,
-        "saved_reports": [],  # Session archive for Dashboard two-date comparison
-        "groq_api_key_input": "",
+        "confirm_eng_ack": False,
+        "approval_reset_notice": "",
         "just_approved": False,
+        # F01 Report History & F07 Diagnostic log
+        "report_history": load_history_from_disk(),
+        "diagnostic_log": [],
+        "pdf_last_error": None,
     }
-    for key, val in defaults.items():
-        if key not in st.session_state:
-            st.session_state[key] = val
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
 
 
 init_session_state()
 
 
 # ==============================================================================
-# 4. HELPER FUNCTIONS: UI, RTL, NORMALIZE, TRANSCRIBE, EXTRACT, VALIDATE, PDF
+# 5. CORE HELPERS: B01 APPROVAL LOCK, B02 HEADER CHECK, B06 NORMALIZATION, F07 LOG
 # ==============================================================================
+def log_event(stage: str, category: str, detail: str, model: str = "", request_id: str = "") -> None:
+    """F07: Log diagnostic metadata only — NEVER logs API keys, raw audio, or confidential data."""
+    entry = {
+        "timestamp": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "stage": stage,
+        "category": category,
+        "model": model,
+        "request_id": request_id,
+        "detail": str(detail)[:220],
+    }
+    logs = st.session_state.get("diagnostic_log", [])
+    logs.insert(0, entry)
+    st.session_state["diagnostic_log"] = logs[:40]
+
+
 def get_groq_api_key() -> str:
-    """Safely load Groq API key from st.secrets, env var, or sidebar input (never hardcoded)."""
-    user_key = st.session_state.get("groq_api_key_input", "").strip()
-    if user_key:
-        return user_key
+    """Read key from Streamlit secrets, env var, or Settings session input (never hardcoded)."""
+    ui_key = (st.session_state.get("groq_api_key_input") or "").strip()
+    if ui_key:
+        return ui_key
     try:
-        secret_key = st.secrets.get("GROQ_API_KEY", "")
-        if secret_key:
-            return str(secret_key).strip()
+        sec_key = st.secrets.get("GROQ_API_KEY", "")
+        if sec_key:
+            return str(sec_key).strip()
     except Exception:
         pass
-    env_key = os.getenv("GROQ_API_KEY", "").strip()
-    return env_key
+    return (os.getenv("GROQ_API_KEY") or "").strip()
+
+
+def next_activity_id() -> str:
+    """Generate stable, never-reused activity ID (B07 fix)."""
+    seq = int(st.session_state.get("activity_seq", 1))
+    st.session_state["activity_seq"] = seq + 1
+    return f"ACT-{seq:03d}"
+
+
+def ensure_activity_ids(activities: List[Dict[str, Any]]) -> None:
+    """Ensure every activity row owns a unique stable ID (ACT-xxx)."""
+    seen = set()
+    for a in activities:
+        aid = str(a.get("id") or "").strip()
+        if not aid or aid in seen:
+            aid = next_activity_id()
+            a["id"] = aid
+        seen.add(aid)
+
+
+def compute_dpr_fingerprint() -> str:
+    """
+    B01 CRITICAL FIX:
+    Compute deterministic SHA-256 fingerprint of EVERY field affecting the DPR.
+    Any edit to metadata, transcript, tables, photo links/captions/dates, or
+    reviewer notes changes this hash and immediately invalidates approval.
+    """
+    meta = st.session_state.get("project_meta", {})
+    norm_meta = {
+        "project_name": str(meta.get("project_name") or "").strip(),
+        "site_location": str(meta.get("site_location") or "").strip(),
+        "report_date": str(meta.get("report_date") or ""),
+        "report_no": str(meta.get("report_no") or "").strip(),
+        "prepared_by": str(meta.get("prepared_by") or "").strip(),
+        "reviewed_by": str(meta.get("reviewed_by") or "").strip(),
+        "weather": str(meta.get("weather") or "").strip(),
+    }
+    norm_photos = [
+        {
+            "id": p.get("id", ""),
+            "filename": p.get("filename", ""),
+            "activity_id": p.get("activity_id", UNASSIGNED_ID),
+            "caption": str(p.get("caption") or "").strip(),
+            "capture_date": str(p.get("capture_date") or "").strip(),
+            "size": len(p.get("bytes") or b""),
+        }
+        for p in st.session_state.get("photos", [])
+    ]
+    payload = {
+        "meta": norm_meta,
+        "original_transcript": str(st.session_state.get("original_transcript") or "").strip(),
+        "corrected_transcript": str(st.session_state.get("corrected_transcript") or "").strip(),
+        "dpr_data": st.session_state.get("dpr_data", {}),
+        "photos": norm_photos,
+        "reviewer_comments": str(st.session_state.get("reviewer_comments") or "").strip(),
+    }
+    serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def is_currently_approved() -> bool:
+    """Return True ONLY if status is Approved AND content matches the approved hash."""
+    if st.session_state.get("approval_status") != "Approved":
+        return False
+    saved_fp = st.session_state.get("approved_fingerprint", "")
+    if not saved_fp:
+        return False
+    return compute_dpr_fingerprint() == saved_fp
+
+
+def invalidate_approval_if_changed(reason: str = "Report content changed after approval.") -> bool:
+    """
+    B01 CRITICAL FIX:
+    If the DPR was previously Approved and ANY field changed, immediately revert
+    to Draft, clear approval timestamp & confirmation checkbox, increment revision,
+    and re-validate. Returns True if invalidation occurred.
+    """
+    if st.session_state.get("approval_status") == "Approved":
+        current_fp = compute_dpr_fingerprint()
+        if current_fp != st.session_state.get("approved_fingerprint", ""):
+            st.session_state["approval_status"] = "Draft"
+            st.session_state["approval_timestamp"] = ""
+            st.session_state["approved_fingerprint"] = ""
+            st.session_state["confirm_eng_ack"] = False
+            st.session_state["revision_no"] = int(st.session_state.get("revision_no", 1)) + 1
+            st.session_state["approval_reset_notice"] = (
+                f"Approval reset to Draft (Rev {st.session_state['revision_no']}): {reason} "
+                "Please re-review and re-approve before exporting the final PDF."
+            )
+            st.session_state["validation_flags"] = validate_report(
+                st.session_state["project_meta"],
+                st.session_state["dpr_data"],
+                st.session_state["photos"],
+            )
+            return True
+    return False
+
+
+def validate_header_fields(meta: Dict[str, Any]) -> Dict[str, str]:
+    """
+    B02 HIGH FIX:
+    Strictly validate required Project Details fields (trimmed whitespace, valid date).
+    Returns dict mapping field_key -> specific error message.
+    """
+    errors: Dict[str, str] = {}
+    if not str(meta.get("project_name") or "").strip():
+        errors["project_name"] = "Project Name is required (cannot be blank)."
+    if not str(meta.get("site_location") or "").strip():
+        errors["site_location"] = "Site / Location is required (cannot be blank)."
+    rdate = meta.get("report_date")
+    if not isinstance(rdate, (dt.date, dt.datetime)):
+        errors["report_date"] = "Please select a valid Report Date."
+    if not str(meta.get("prepared_by") or "").strip():
+        errors["prepared_by"] = "Prepared By (engineer name) is required."
+    return errors
+
+
+def navigate_to(screen: str) -> None:
+    """Single centralized navigation setter (B04 fix)."""
+    if screen in ALL_VIEWS:
+        st.session_state["current_screen"] = screen
 
 
 def is_rtl_text(text: str) -> bool:
-    """Detect Arabic/Urdu/Sindhi/Punjabi Shahmukhi/Pashto script characters."""
     if not text:
         return False
     arabic_chars = len(re.findall(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]", text))
@@ -1089,7 +1004,6 @@ def is_rtl_text(text: str) -> bool:
 
 
 def safe_esc(value: Any, fallback: str = "Not Reported") -> str:
-    """HTML-escape any dynamic text to prevent broken markup or XSS."""
     if value is None:
         return fallback
     s = str(value).strip()
@@ -1099,160 +1013,134 @@ def safe_esc(value: Any, fallback: str = "Not Reported") -> str:
 
 
 def render_quote_html(quote: Optional[str]) -> str:
-    """Render original-language quote cleanly with RTL support for Arabic-script text."""
     if not quote or not str(quote).strip():
-        return '<span style="color:#78909C;">—</span>'
+        return '<span style="color:#64748B;">—</span>'
     q = html.escape(str(quote).strip())
     if is_rtl_text(quote):
-        return f'<div dir="rtl" class="quote-inline" style="text-align:right;">“{q}”</div>'
-    return f'<span class="quote-inline">“{q}”</span>'
-
-
-def provenance_badge_html(prov: str) -> str:
-    """Return colour-coded provenance pill HTML."""
-    p = (prov or "Unconfirmed").strip()
-    if p == "Source Transcript":
-        return '<span class="badge badge-source">🎙 Source Transcript</span>'
-    if p == "User-Edited":
-        return '<span class="badge badge-edited">✏️ User-Edited</span>'
-    return '<span class="badge badge-unconfirmed">❔ Unconfirmed</span>'
+        return f'<div dir="rtl" class="quote-chip" style="text-align:right;">“{q}”</div>'
+    return f'<span class="quote-chip">“{q}”</span>'
 
 
 def status_badge_html(status: str) -> str:
-    """Return approval status badge HTML."""
-    s = status or "Draft"
-    if s == "Approved":
-        return '<span class="badge badge-approved">✅ Approved</span>'
-    if s == "Reviewed":
-        return '<span class="badge badge-reviewed">👁 Reviewed</span>'
-    if s == "Needs Clarification":
-        return '<span class="badge badge-clarify">⚠️ Needs Clarification</span>'
-    return '<span class="badge badge-draft">📝 Draft</span>'
+    if status == "Approved":
+        return '<span class="badge b-approved">Approved</span>'
+    if status == "Needs Clarification":
+        return '<span class="badge b-clarify">Needs Clarification</span>'
+    return '<span class="badge b-draft">Draft</span>'
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_lottie_url(url: str) -> Optional[Dict[str, Any]]:
-    """Fetch Lottie animation JSON safely with short timeout; return None if offline."""
-    try:
-        r = requests.get(url, timeout=3)
-        if r.status_code == 200:
-            return r.json()
-    except Exception:
+def origin_badge_html(origin: str) -> str:
+    if origin == "live_ai":
+        m = html.escape(st.session_state.get("model_used_last") or "Groq Free AI")
+        return f'<span class="badge b-live">Live AI • {m}</span>'
+    if origin == "fallback":
+        return '<span class="badge b-fallback">Rule-Based Fallback</span>'
+    if origin == "demo":
+        return '<span class="badge b-demo">Preloaded Demo Data</span>'
+    return '<span class="badge b-draft">Not Extracted Yet</span>'
+
+
+# ===== B06 FIX: CLEAN ENGLISH DISPLAY NORMALIZATION (KEEPING ORIGINAL QUOTES!) =====
+def normalize_unit_display(unit_raw: Optional[str]) -> Optional[str]:
+    """Normalize construction unit strings to clean English/SI notation; never invent a missing unit."""
+    if not unit_raw or not str(unit_raw).strip():
         return None
-    return None
+    u = str(unit_raw).strip().lower()
+    mapping = {
+        "cubic meter": "m³", "cubic meters": "m³", "cubic metre": "m³", "cubic metres": "m³",
+        "cum": "m³", "m3": "m³", "m³": "m³",
+        "cft": "cft", "cubic feet": "cft", "cubic foot": "cft",
+        "sqft": "sqft", "sq ft": "sqft", "square feet": "sqft", "square foot": "sqft",
+        "sqm": "m²", "sq m": "m²", "m2": "m²", "m²": "m²", "square meter": "m²", "square meters": "m²",
+        "bag": "bags", "bags": "bags",
+        "ton": "ton", "tons": "ton", "tonne": "ton", "tonnes": "ton",
+        "kg": "kg", "kgs": "kg",
+        "liter": "L", "liters": "L", "litre": "L", "litres": "L",
+        "rft": "rft", "meter": "m", "meters": "m", "nos": "nos", "no": "nos",
+    }
+    return mapping.get(u, str(unit_raw).strip())
 
 
-def show_lottie(anim_key: str, height: int = 120, fallback_emoji: str = "🏗️", caption: str = "") -> None:
-    """Display Lottie animation if available, otherwise clean animated emoji fallback."""
-    if LOTTIE_AVAILABLE and anim_key in LOTTIE_URLS:
-        data = load_lottie_url(LOTTIE_URLS[anim_key])
-        if data:
-            st_lottie(data, height=height, key=f"lottie_{anim_key}_{id(data)}_{time.time_ns() % 10000}")
-            if caption:
-                st.caption(caption)
-            return
-    st.markdown(
-        f"""
-        <div style="text-align:center; padding:0.4rem;">
-            <span style="font-size:2.4rem; display:inline-block; animation:floatSlow 2.5s infinite;">{fallback_emoji}</span>
-            <div style="font-size:0.85rem; font-weight:600; color:#004E89;">{html.escape(caption)}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def compute_workflow_progress() -> Tuple[int, List[Tuple[str, str]]]:
-    """Compute step completion states & overall % for the 6-step bounded workflow."""
-    has_capture = bool(
-        st.session_state["project_meta"].get("project_name", "").strip()
-        or st.session_state["audio_bytes"]
-        or st.session_state["photos"]
-        or st.session_state["original_transcript"].strip()
-    )
-    has_transcript = bool(st.session_state["corrected_transcript"].strip() or st.session_state["original_transcript"].strip())
-    d = st.session_state["dpr_data"]
-    has_extract = any(d.get(k) for k in ("activities", "manpower", "equipment", "materials", "delays", "issues", "next_steps"))
-    has_validate = bool(has_extract or st.session_state["validation_flags"])
-    is_approved = st.session_state["approval_status"] == "Approved"
-    is_reviewed = st.session_state["approval_status"] in {"Reviewed", "Approved"}
-
-    states = [
-        ("1. Capture", "done" if has_capture else "active"),
-        ("2. Transcribe", "done" if has_transcript else ("active" if has_capture else "")),
-        ("3. Extract", "done" if has_extract else ("active" if has_transcript else "")),
-        ("4. Validate", "done" if has_validate and has_extract else ("active" if has_extract else "")),
-        ("5. Approve", "done" if is_approved else ("active" if is_reviewed or has_validate else "")),
-        ("6. Generate", "done" if is_approved else ("active" if has_extract else "")),
-    ]
-    pct = 0
-    if has_capture:
-        pct = 20
-    if has_transcript:
-        pct = 40
-    if has_extract:
-        pct = 60
-    if has_validate:
-        pct = 80
-    if is_approved:
-        pct = 100
-    return pct, states
-
-
-def render_hero_and_stepper() -> None:
-    """Render animated gradient hero banner, accountability note, and 6-step progress stepper."""
-    status = st.session_state["approval_status"]
-    rno = st.session_state["project_meta"].get("report_no", "—")
-    pct, states = compute_workflow_progress()
-
-    st.markdown(
-        f"""
-        <div class="hero-banner">
-            <div class="floating-icons">
-                <span class="floating-icon-1">🏗️</span>
-                <span class="floating-icon-2">📋</span>
-                <span class="floating-icon-3">🦺</span>
-            </div>
-            <div style="font-size:0.76rem; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; opacity:0.9;">
-                PakAngels Cohort 12 • {PRD_DOC_REF}
-            </div>
-            <h1>🏗️ {APP_TITLE}</h1>
-            <p class="hero-subtitle">{APP_SUBTITLE}</p>
-            <div class="hero-meta-row">
-                <span class="hero-chip">📄 {html.escape(rno)}</span>
-                <span class="hero-chip">🏷️ Status: {html.escape(status)}</span>
-                <span class="hero-chip">🇵🇰 Tier 1: UR • EN • SD • PA • PS</span>
-                <span class="hero-chip">⚡ Progress: {pct}%</span>
-            </div>
-        </div>
-        <div class="principle-strip">
-            <strong>🛡️ Accountability & Safety Notice (MVP Prototype):</strong>
-            AI prepares &amp; organizes site facts — the <b>responsible engineer remains accountable</b>.
-            Missing facts stay blank / <i>"Not Reported"</i> / <i>"Needs Confirmation"</i>.
-            This app does <b>NOT</b> certify structural safety, quality, or make contractual decisions.
-            Session-only storage (no permanent database).
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    pills_html = "".join(f'<div class="step-pill {cls}">{label}</div>' for label, cls in states)
-    st.markdown(f'<div class="stepper-wrap">{pills_html}</div>', unsafe_allow_html=True)
-    st.progress(pct / 100.0)
-
-
-def normalize_transcript(raw_text: str) -> str:
+def normalize_duration_en(dur_raw: Optional[str]) -> Optional[str]:
     """
-    Stage B: Normalization.
-    Preserve original text separately; generate a normalized helper copy that maps
-    common Roman Urdu/Urdu numeric words and construction terminology for cleaner extraction.
+    B06 FIX: Convert Roman Urdu / Urdu durations to clear English display values
+    while leaving original evidence_quote untouched.
+      Examples:
+        '2 ghanta'   -> '2 hours'
+        '2 ghantay'  -> '2 hours'
+        '1 ghanta'   -> '1 hour'
+        'دو گھنٹے'   -> '2 hours'
+        '30 min'     -> '30 minutes'
+        '1.5 hr'     -> '1.5 hours'
     """
+    if not dur_raw or not str(dur_raw).strip():
+        return None
+    s = str(dur_raw).strip()
+    # Replace Urdu/Roman Urdu number words for duration parsing
+    tmp = s
+    for word, digit in NUMBER_WORDS.items():
+        if is_rtl_text(word):
+            tmp = tmp.replace(word, digit)
+        else:
+            tmp = re.sub(rf"\b{re.escape(word)}\b", digit, tmp, flags=re.IGNORECASE)
+
+    # Hours patterns
+    m_hr = re.search(r"(\d+(?:\.\d+)?)\s*(?:ghanta|ghante|ghantay|ghanton|hr|hrs|hour|hours|گھنٹے|گھنٹہ|گھنٹوں)\b", tmp, re.IGNORECASE)
+    if m_hr:
+        val_str = m_hr.group(1)
+        val_num = float(val_str)
+        val_disp = str(int(val_num)) if val_num.is_integer() else val_str
+        return f"{val_disp} {'hour' if val_num == 1 else 'hours'}"
+
+    # Minutes patterns
+    m_min = re.search(r"(\d+(?:\.\d+)?)\s*(?:min|mins|minute|minutes|منٹ)\b", tmp, re.IGNORECASE)
+    if m_min:
+        val_str = m_min.group(1)
+        val_num = float(val_str)
+        val_disp = str(int(val_num)) if val_num.is_integer() else val_str
+        return f"{val_disp} {'minute' if val_num == 1 else 'minutes'}"
+
+    # Days patterns
+    m_day = re.search(r"(\d+(?:\.\d+)?)\s*(?:din|day|days|دن)\b", tmp, re.IGNORECASE)
+    if m_day:
+        val_str = m_day.group(1)
+        val_num = float(val_str)
+        val_disp = str(int(val_num)) if val_num.is_integer() else val_str
+        return f"{val_disp} {'day' if val_num == 1 else 'days'}"
+
+    return s
+
+
+def normalize_extracted_display_values(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply B06 English display normalization to all extracted rows (never mutates evidence_quote!)."""
+    ensure_activity_ids(data.get("activities", []))
+    for a in data.get("activities", []):
+        if a.get("unit"):
+            a["unit"] = normalize_unit_display(a["unit"])
+    for mt in data.get("materials", []):
+        if mt.get("unit"):
+            mt["unit"] = normalize_unit_display(mt["unit"])
+    for dl in data.get("delays", []):
+        if dl.get("duration"):
+            dl["duration"] = normalize_duration_en(dl["duration"])
+        # Normalize common Roman Urdu delay causes
+        c = str(dl.get("cause") or "").strip().lower()
+        if c in {"barish", "baarish", "بارش"}:
+            dl["cause"] = "Rain"
+        elif c in {"bijli", "light", "بجلی"}:
+            dl["cause"] = "Electricity / power failure"
+    for is_ in data.get("issues", []):
+        if is_.get("duration"):
+            is_["duration"] = normalize_duration_en(is_["duration"])
+    return data
+
+
+def normalize_transcript_helper(raw_text: str) -> str:
+    """Create a helper copy with number words & glossary terms annotated; keeps original verbatim."""
     if not raw_text:
         return ""
-    text = raw_text.strip()
-    # Replace whole numeric words safely
-    tokens = text.split()
-    out_tokens: List[str] = []
+    tokens = raw_text.strip().split()
+    out_tokens = []
     for tok in tokens:
         clean = tok.strip(",.;:،۔!?\"'()").lower()
         if clean in NUMBER_WORDS:
@@ -1260,16 +1148,69 @@ def normalize_transcript(raw_text: str) -> str:
         else:
             out_tokens.append(tok)
     norm = " ".join(out_tokens)
-
-    # Append glossary normalization hints (without destroying original words!)
-    hits: List[str] = []
+    hits = []
     low = norm.lower()
     for term, canonical in CONSTRUCTION_GLOSSARY.items():
-        if term in low and canonical not in hits:
+        if term in low and f"{term}->{canonical}" not in hits:
             hits.append(f"{term}->{canonical}")
-    if hits:
-        return f"{norm}\n[Glossary Terms Detected: {', '.join(hits[:20])}]"
-    return norm
+    return f"{norm}\n[Glossary: {', '.join(hits[:18])}]" if hits else norm
+
+
+# ==============================================================================
+# 6. GROQ API RELIABILITY LAYER (Backoff, Jitter, Retry-After, Fallback)
+# ==============================================================================
+def _get_status_code(exc: Exception) -> Optional[int]:
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code
+    m = re.search(r"\b(400|401|403|404|413|429|500|502|503|504)\b", str(exc))
+    return int(m.group(1)) if m else None
+
+
+def _get_retry_after(exc: Exception) -> Optional[float]:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers:
+        val = headers.get("retry-after") or headers.get("Retry-After")
+        if val:
+            try:
+                return max(0.5, min(8.0, float(val)))
+            except Exception:
+                return None
+    return None
+
+
+def _get_request_id(exc: Exception) -> str:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers:
+        return str(headers.get("x-request-id") or headers.get("x-groq-request-id") or "")
+    return ""
+
+
+def fetch_available_groq_models(api_key: str) -> Tuple[List[str], List[str], Optional[str]]:
+    """Query Groq's free `models.list()` endpoint to discover active STT & LLM models for the key."""
+    if not GROQ_SDK_AVAILABLE:
+        return list(FREE_WHISPER_MODELS), list(FREE_LLM_MODELS), "Groq SDK not installed."
+    if not api_key:
+        return list(FREE_WHISPER_MODELS), list(FREE_LLM_MODELS), "Add a free Groq API key first."
+    try:
+        client = Groq(api_key=api_key, timeout=20.0)
+        resp = client.models.list()
+        ids = sorted({m.id for m in getattr(resp, "data", []) if getattr(m, "id", None)})
+        stt = [m for m in ids if "whisper" in m.lower() and "distil" not in m.lower()]
+        skip_kw = ("whisper", "tts", "guard", "safeguard", "embed", "rerank", "moderation", "playai", "orpheus")
+        llm = [m for m in ids if not any(k in m.lower() for k in skip_kw)]
+        stt_sorted = [m for m in FREE_WHISPER_MODELS if m in stt] + [m for m in stt if m not in FREE_WHISPER_MODELS]
+        llm_sorted = [m for m in FREE_LLM_MODELS if m in llm] + [m for m in llm if m not in FREE_LLM_MODELS]
+        log_event("settings", "models_list_ok", f"Found {len(stt_sorted)} STT, {len(llm_sorted)} LLM models.")
+        return stt_sorted or list(FREE_WHISPER_MODELS), llm_sorted or list(FREE_LLM_MODELS), None
+    except Exception as exc:
+        code = _get_status_code(exc)
+        log_event("settings", f"models_list_err_{code or 'unknown'}", "Failed to fetch model list.", request_id=_get_request_id(exc))
+        if code in (401, 403):
+            return list(FREE_WHISPER_MODELS), list(FREE_LLM_MODELS), "AI service unavailable: invalid key or permission denied."
+        return list(FREE_WHISPER_MODELS), list(FREE_LLM_MODELS), "Could not fetch model list right now. Using defaults."
 
 
 def transcribe_audio(
@@ -1280,177 +1221,123 @@ def transcribe_audio(
     whisper_model: str = DEFAULT_WHISPER_MODEL,
 ) -> Dict[str, Any]:
     """
-    Stage A: Groq Whisper Speech-to-Text.
-    Returns dict: {ok, text, language, confidence, error, retryable}
-    Never crashes; gracefully catches HTTP 429, timeout, invalid key, bad audio.
+    Stage 1: Groq Whisper STT with full audit error-handling matrix:
+      - Pre-validates format & <= 25 MB limit (never retries invalid input / 400 / 413)
+      - Never retries 401 / 403 (invalid credentials)
+      - Bounded exponential backoff + jitter + Retry-After on 429 & transient 5xx/timeout
     """
     if not GROQ_SDK_AVAILABLE:
-        return {
-            "ok": False,
-            "error": "Groq SDK not installed. Install `groq` or type/paste transcript manually.",
-            "retryable": False,
-        }
+        return {"ok": False, "error": "Groq SDK unavailable. Type your update below.", "retryable": False}
     if not api_key:
-        return {
-            "ok": False,
-            "error": "Groq API key missing! Sidebar mein apni key dalein ya manual/demo transcript use karein.",
-            "retryable": False,
-        }
+        log_event("transcribe", "missing_key", "No API key configured.", model=whisper_model)
+        return {"ok": False, "error": "AI service unavailable. Your draft is saved — add a Groq key in Settings or type your update.", "retryable": False}
     if not audio_bytes:
-        return {"ok": False, "error": "No audio data found. Please record or upload an audio file.", "retryable": False}
+        return {"ok": False, "error": "No audio recorded or uploaded.", "retryable": False}
     if len(audio_bytes) > MAX_AUDIO_BYTES:
-        return {
-            "ok": False,
-            "error": f"File exceeds {MAX_AUDIO_MB} MB Groq limit ({len(audio_bytes)/(1024*1024):.1f} MB). Please compress or trim.",
-            "retryable": False,
-        }
+        mb = len(audio_bytes) / (1024 * 1024)
+        log_event("transcribe", "file_too_large", f"{mb:.1f} MB > {MAX_AUDIO_MB} MB", model=whisper_model)
+        return {"ok": False, "error": f"File size {mb:.1f} MB exceeds the {MAX_AUDIO_MB} MB limit. Please upload a smaller audio file.", "retryable": False}
 
-    ext = Path(filename).suffix.lower().lstrip(".") or "webm"
+    ext = Path(filename or "voice.webm").suffix.lower().lstrip(".")
     if ext not in ALLOWED_AUDIO_EXTS:
-        return {
-            "ok": False,
-            "error": f"Unsupported audio format '.{ext}'. Allowed: {', '.join(ALLOWED_AUDIO_EXTS)}.",
-            "retryable": False,
-        }
+        log_event("transcribe", "invalid_format", f"Rejected .{ext}", model=whisper_model)
+        return {"ok": False, "error": f"Unsupported audio format '.{ext}'. Allowed: {', '.join(ALLOWED_AUDIO_EXTS).upper()}.", "retryable": False}
 
-    lang_meta = LANGUAGES.get(language_label, LANGUAGES["Auto-Detect"])
-    lang_code = lang_meta.get("code")
-
+    lang_code = LANGUAGES.get(language_label, LANGUAGES["Auto-Detect"]).get("code")
     try:
-        client = Groq(api_key=api_key, timeout=60.0)
-        kwargs: Dict[str, Any] = {
-            "model": whisper_model,
-            "file": (filename or f"voice_note.{ext}", audio_bytes),
-            "response_format": "verbose_json",
-            "temperature": 0.0,
-        }
-        if lang_code:
-            kwargs["language"] = lang_code
-
-        transcription = client.audio.transcriptions.create(**kwargs)
-        text = getattr(transcription, "text", None) or (transcription.get("text") if isinstance(transcription, dict) else "")
-        detected_lang = (
-            getattr(transcription, "language", None)
-            or (transcription.get("language") if isinstance(transcription, dict) else None)
-            or language_label
-        )
-
-        # Derive confidence honestly from segment avg_logprob when returned by verbose_json
-        segments = getattr(transcription, "segments", None)
-        if segments is None and isinstance(transcription, dict):
-            segments = transcription.get("segments")
-        confidence_str: Optional[str] = None
-        if segments and isinstance(segments, list):
-            logprobs = []
-            for seg in segments:
-                lp = seg.get("avg_logprob") if isinstance(seg, dict) else getattr(seg, "avg_logprob", None)
-                if isinstance(lp, (int, float)):
-                    logprobs.append(lp)
-            if logprobs:
-                avg_lp = sum(logprobs) / len(logprobs)
-                pct = max(0.0, min(100.0, math.exp(avg_lp) * 100.0))
-                confidence_str = f"{pct:.0f}%"
-
-        if not text or not str(text).strip():
-            return {
-                "ok": False,
-                "error": "Whisper returned an empty transcript. Audio may be silent or noisy — try re-recording or typing manually.",
-                "retryable": True,
-            }
-
-        return {
-            "ok": True,
-            "text": str(text).strip(),
-            "language": str(detected_lang),
-            "confidence": confidence_str,
-            "error": None,
-            "retryable": False,
-        }
-
-    except Exception as exc:
-        msg = str(exc)
-        low = msg.lower()
-        if "429" in msg or "rate limit" in low or "quota" in low:
-            return {
-                "ok": False,
-                "error": "Groq API rate limit / quota exceeded (HTTP 429). Wait a moment and click Retry, or paste transcript manually.",
-                "retryable": True,
-            }
-        if "401" in msg or "invalid api key" in low or "authentication" in low:
-            return {
-                "ok": False,
-                "error": "Invalid Groq API Key (HTTP 401). Please double-check your key in sidebar or Streamlit secrets.",
-                "retryable": False,
-            }
-        if "timeout" in low or "timed out" in low:
-            return {
-                "ok": False,
-                "error": "Groq API request timed out. Check your internet connection and click Retry, or use manual transcript.",
-                "retryable": True,
-            }
-        return {
-            "ok": False,
-            "error": f"Transcription failed: {msg[:240]}. You can Retry or paste the transcript manually.",
-            "retryable": True,
-        }
-
-
-def _safe_float(val: Any) -> Optional[float]:
-    if val is None or val == "" or str(val).lower() in {"null", "none", "nan"}:
-        return None
-    try:
-        return float(str(val).replace(",", "").strip())
+        client = Groq(api_key=api_key, timeout=API_TIMEOUT_SEC)
     except Exception:
-        return None
+        return {"ok": False, "error": "AI service unavailable. Your draft is saved.", "retryable": False}
 
+    for attempt in range(MAX_TRANSIENT_RETRIES + 1):
+        try:
+            kwargs: Dict[str, Any] = {
+                "model": whisper_model,
+                "file": (filename or f"voice_note.{ext}", audio_bytes),
+                "response_format": "verbose_json",
+                "temperature": 0.0,
+            }
+            if lang_code:
+                kwargs["language"] = lang_code
 
-def _safe_int(val: Any) -> Optional[int]:
-    f = _safe_float(val)
-    return int(round(f)) if f is not None else None
+            transcription = client.audio.transcriptions.create(**kwargs)
+            text = getattr(transcription, "text", None) or (transcription.get("text") if isinstance(transcription, dict) else "")
+            detected_lang = getattr(transcription, "language", None) or (transcription.get("language") if isinstance(transcription, dict) else None) or language_label
+            segments = getattr(transcription, "segments", None)
+            if segments is None and isinstance(transcription, dict):
+                segments = transcription.get("segments")
 
+            conf_str = None
+            if segments and isinstance(segments, list):
+                lps = [
+                    (s.get("avg_logprob") if isinstance(s, dict) else getattr(s, "avg_logprob", None))
+                    for s in segments
+                ]
+                valid_lps = [x for x in lps if isinstance(x, (int, float))]
+                if valid_lps:
+                    conf_str = f"{max(0.0, min(100.0, math.exp(sum(valid_lps) / len(valid_lps)) * 100.0)):.0f}%"
 
-def fetch_available_groq_models(api_key: str) -> Tuple[List[str], List[str], Optional[str]]:
-    """
-    Query Groq's free `models.list()` endpoint to detect active STT & LLM models
-    enabled on the user's own Groq Free-Tier account (zero paid assumptions).
-    """
-    if not GROQ_SDK_AVAILABLE:
-        return list(FREE_WHISPER_MODELS), list(FREE_LLM_MODELS), "Groq SDK not installed."
-    if not api_key:
-        return list(FREE_WHISPER_MODELS), list(FREE_LLM_MODELS), "Add your free Groq API key first."
-    try:
-        client = Groq(api_key=api_key, timeout=20.0)
-        resp = client.models.list()
-        ids = sorted({m.id for m in getattr(resp, "data", []) if getattr(m, "id", None)})
-        stt = [m for m in ids if "whisper" in m.lower() and "distil" not in m.lower()]
-        # Exclude audio/guard/moderation/embedding-only models from extraction dropdown
-        skip_kw = ("whisper", "tts", "guard", "safeguard", "embed", "rerank", "moderation", "playai", "orpheus")
-        llm = [m for m in ids if not any(k in m.lower() for k in skip_kw)]
-        # Keep preferred free-tier models at top if present
-        stt_sorted = [m for m in FREE_WHISPER_MODELS if m in stt] + [m for m in stt if m not in FREE_WHISPER_MODELS]
-        llm_sorted = [m for m in FREE_LLM_MODELS if m in llm] + [m for m in llm if m not in FREE_LLM_MODELS]
-        return (
-            stt_sorted or list(FREE_WHISPER_MODELS),
-            llm_sorted or list(FREE_LLM_MODELS),
-            None,
-        )
-    except Exception as exc:
-        return list(FREE_WHISPER_MODELS), list(FREE_LLM_MODELS), f"Could not fetch models: {str(exc)[:140]}"
+            if not text or not str(text).strip():
+                log_event("transcribe", "empty_transcript", "Audio returned blank text.", model=whisper_model)
+                return {"ok": False, "error": "Transcription failed (empty audio). Retry or type your update.", "retryable": True}
+
+            log_event("transcribe", "success", f"Transcribed {len(str(text))} chars.", model=whisper_model)
+            return {"ok": True, "text": str(text).strip(), "language": str(detected_lang), "confidence": conf_str, "error": None}
+
+        except Exception as exc:
+            code = _get_status_code(exc)
+            req_id = _get_request_id(exc)
+            low = str(exc).lower()
+            if code in (401, 403):
+                log_event("transcribe", f"auth_{code}", "Invalid key or permission denied.", model=whisper_model, request_id=req_id)
+                return {"ok": False, "error": "AI service unavailable. Your draft is saved. (Check API key in Settings.)", "retryable": False}
+            if code in (400, 413):
+                log_event("transcribe", f"bad_input_{code}", "Invalid or oversized audio rejected by API.", model=whisper_model, request_id=req_id)
+                return {"ok": False, "error": f"Audio rejected by server (HTTP {code}). Check format & keep file under {MAX_AUDIO_MB} MB.", "retryable": False}
+            if code == 429:
+                log_event("transcribe", "rate_limit_429", f"Attempt {attempt + 1}", model=whisper_model, request_id=req_id)
+                if attempt < MAX_TRANSIENT_RETRIES:
+                    wait_s = _get_retry_after(exc) or (min(6.0, (2 ** attempt) + random.uniform(0.2, 0.8)))
+                    time.sleep(wait_s)
+                    continue
+                return {"ok": False, "error": "Service busy. Try again shortly or type your update.", "retryable": True}
+            if (code is not None and 500 <= code < 600) or "timeout" in low or "timed out" in low or "connection" in low:
+                log_event("transcribe", f"transient_{code or 'timeout'}", f"Attempt {attempt + 1}", model=whisper_model, request_id=req_id)
+                if attempt < MAX_TRANSIENT_RETRIES:
+                    time.sleep(min(5.0, (1.5 ** attempt) + random.uniform(0.2, 0.7)))
+                    continue
+                return {"ok": False, "error": "Transcription failed. Retry or type your update.", "retryable": True}
+            log_event("transcribe", "error", "Unexpected transcription failure.", model=whisper_model, request_id=req_id)
+            return {"ok": False, "error": "Transcription failed. Retry or type your update.", "retryable": True}
+
+    return {"ok": False, "error": "Transcription failed. Retry or type your update.", "retryable": True}
 
 
 def _clean_json_text(raw: str) -> str:
-    """Strip optional <think>...</think> reasoning tags and ```json markdown fences."""
     s = (raw or "").strip()
     s = re.sub(r"<think>.*?</think>", "", s, flags=re.DOTALL | re.IGNORECASE).strip()
     if s.startswith("```"):
         s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.IGNORECASE)
         s = re.sub(r"\s*```$", "", s)
-    # Extract outermost JSON object if surrounded by extra prose
-    first_brace = s.find("{")
-    last_brace = s.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        s = s[first_brace : last_brace + 1]
+    fb, lb = s.find("{"), s.rfind("}")
+    if fb != -1 and lb > fb:
+        s = s[fb : lb + 1]
     return s.strip()
+
+
+def _safe_nonneg_float(val: Any) -> Optional[float]:
+    if val is None or str(val).strip().lower() in {"", "null", "none", "nan"}:
+        return None
+    try:
+        num = float(str(val).replace(",", "").strip())
+        return num if num >= 0 else None
+    except Exception:
+        return None
+
+
+def _safe_nonneg_int(val: Any) -> Optional[int]:
+    f = _safe_nonneg_float(val)
+    return int(round(f)) if f is not None else None
 
 
 def extract_with_groq(
@@ -1460,31 +1347,33 @@ def extract_with_groq(
     llm_model: str = DEFAULT_LLM_MODEL,
 ) -> Dict[str, Any]:
     """
-    Stage C: Strict JSON-Schema Extraction via Groq Free-Tier Open-Weight LLM.
-    Automatically rotates to backup free-tier models if the selected model is
-    rate-limited (429), unavailable (404), or restricted (403).
-    Validates output with Pydantic v2 so malformed JSON never breaks the UI.
+    Stage 2: Strict JSON extraction via Groq Free-Tier open-weight models.
+    Enforces non-negative numbers, explicit units, conflict preservation,
+    English normalization (B06) while keeping verbatim source quotes, and
+    bounded retry + free-tier model rotation.
     """
     if not GROQ_SDK_AVAILABLE:
-        return {"ok": False, "error": "Groq SDK not installed. Using offline fallback extractor.", "retryable": False}
+        return {"ok": False, "error": "Groq SDK not installed. Use Rule-Based Fallback.", "retryable": False}
     if not api_key:
-        return {"ok": False, "error": "No Groq API key provided. Using free offline rule-based fallback extractor.", "retryable": False}
+        log_event("extract", "missing_key", "No API key configured.", model=llm_model)
+        return {"ok": False, "error": "AI service unavailable. Your draft is saved.", "retryable": False}
     if not transcript or not transcript.strip():
-        return {"ok": False, "error": "Transcript is empty. Capture voice or type a site update first.", "retryable": False}
+        return {"ok": False, "error": "Transcript is empty. Capture voice or type an update first.", "retryable": False}
 
-    normalized = normalize_transcript(transcript)
-
+    normalized_ref = normalize_transcript_helper(transcript)
     system_prompt = (
-        "You are a construction DPR extraction engine. "
-        "Extract ONLY facts explicitly present in the transcript. "
-        "NEVER infer, guess, estimate, or invent missing quantities, locations, units, causes, dates, shifts, trades, or progress percentages. "
-        "If a field is not stated in the transcript, use null. "
-        "If the transcript contains TWO DIFFERENT or conflicting values for the same activity quantity or same trade headcount, "
-        "KEEP BOTH entries in the respective array AND add an entry in `conflicts` describing both values. Never silently pick one. "
-        "Preserve original-language words verbatim inside `evidence_quote` (e.g. Urdu/Sindhi/Punjabi/Pashto/Roman Urdu). "
-        "Write activity descriptions, causes, and observations in concise English while keeping original quotes intact. "
-        "Do NOT certify safety, structural adequacy, or quality. "
-        "Return ONLY valid JSON matching this exact schema:\n"
+        "You are SiteReport AI, a strict construction Daily Progress Report extraction engine. "
+        "Extract ONLY facts explicitly stated in the transcript. NEVER invent missing quantities, "
+        "units, locations, causes, dates, shifts, or progress percentages. Use null when unknown. "
+        "All numeric quantities and headcounts MUST be non-negative (>= 0). "
+        "Write display values (activity names, causes, durations) in clear ENGLISH — e.g. convert "
+        "'2 ghanta' / '2 ghantay' / 'دو گھنٹے' to '2 hours', '1 ghanta' to '1 hour', "
+        "'cubic meter' / 'cum' / 'm3' to 'm³'. NEVER infer a missing unit. "
+        "Keep original-language words VERBATIM inside `evidence_quote` for audit traceability. "
+        "If two DIFFERENT/CONFLICTING values appear for the same activity quantity or trade headcount, "
+        "KEEP BOTH entries in the array AND list the conflict inside `conflicts`. Never silently choose one. "
+        "Do NOT certify structural safety, quality, or contractual compliance. "
+        "Return ONLY valid JSON matching this schema:\n"
         "{\n"
         '  "activities": [{"activity": str|null, "location": str|null, "quantity": number|null, "unit": str|null, "status": str|null, "remarks": str|null, "evidence_quote": str|null}],\n'
         '  "manpower": [{"trade": str|null, "headcount": integer|null, "shift": str|null, "evidence_quote": str|null}],\n'
@@ -1499,153 +1388,127 @@ def extract_with_groq(
         '  "confidence": str|null\n'
         "}"
     )
-
     user_prompt = (
-        f"Selected language hint: {language_label}\n"
+        f"Language hint: {language_label}\n"
         f"ORIGINAL TRANSCRIPT:\n\"\"\"\n{transcript}\n\"\"\"\n\n"
-        f"NORMALIZED REFERENCE (for terms/numbers only — quote original text in evidence_quote):\n\"\"\"\n{normalized}\n\"\"\""
+        f"NORMALIZED REFERENCE (quote original words in evidence_quote):\n\"\"\"\n{normalized_ref}\n\"\"\""
     )
 
-    # Try selected model first, then remaining free-tier models as automatic fallback
-    candidates = [llm_model] + [m for m in FREE_LLM_MODELS if m != llm_model]
-    last_err = ""
-
     try:
-        client = Groq(api_key=api_key, timeout=60.0)
-    except Exception as exc:
-        return {"ok": False, "error": f"Groq client init error: {str(exc)[:180]}", "retryable": True}
+        client = Groq(api_key=api_key, timeout=API_TIMEOUT_SEC)
+    except Exception:
+        return {"ok": False, "error": "AI service unavailable. Your draft is saved.", "retryable": False}
+
+    candidates = [llm_model] + [m for m in FREE_LLM_MODELS if m != llm_model]
+    last_user_msg = "Some facts need confirmation. Retry or use Rule-Based Fallback."
 
     for model_id in candidates:
-        try:
-            resp = client.chat.completions.create(
-                model=model_id,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.0,
-                response_format={"type": "json_object"},
-            )
-            raw_json = _clean_json_text(resp.choices[0].message.content or "{}")
-            parsed = json.loads(raw_json)
+        json_retries = 0
+        transient_retries = 0
+        while True:
+            try:
+                resp = client.chat.completions.create(
+                    model=model_id,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=0.0,
+                    response_format={"type": "json_object"},
+                )
+                raw = _clean_json_text(resp.choices[0].message.content or "{}")
+                parsed = json.loads(raw)
 
-            # Clean empty/string numeric coercions prior to strict Pydantic check
-            for a in parsed.get("activities", []) or []:
-                a["quantity"] = _safe_float(a.get("quantity"))
-            for m in parsed.get("manpower", []) or []:
-                m["headcount"] = _safe_int(m.get("headcount"))
-            for e in parsed.get("equipment", []) or []:
-                e["count"] = _safe_int(e.get("count"))
-            for mat in parsed.get("materials", []) or []:
-                mat["quantity"] = _safe_float(mat.get("quantity"))
+                for a in parsed.get("activities", []) or []:
+                    a["quantity"] = _safe_nonneg_float(a.get("quantity"))
+                    a["id"] = next_activity_id()
+                for m in parsed.get("manpower", []) or []:
+                    m["headcount"] = _safe_nonneg_int(m.get("headcount"))
+                for e in parsed.get("equipment", []) or []:
+                    e["count"] = _safe_nonneg_int(e.get("count"))
+                for mt in parsed.get("materials", []) or []:
+                    mt["quantity"] = _safe_nonneg_float(mt.get("quantity"))
 
-            validated = DPRDraftSchema.model_validate(parsed)
-
-            data = {
-                "activities": [x.model_dump() for x in validated.activities],
-                "manpower": [x.model_dump() for x in validated.manpower],
-                "equipment": [x.model_dump() for x in validated.equipment],
-                "materials": [x.model_dump() for x in validated.materials],
-                "delays": [x.model_dump() for x in validated.delays],
-                "issues": [x.model_dump() for x in validated.issues],
-                "next_steps": [x.model_dump() for x in validated.next_steps],
-                "llm_conflicts": [x.model_dump() for x in validated.conflicts],
-                "llm_missing_fields": list(validated.missing_fields),
-            }
-            return {
-                "ok": True,
-                "data": data,
-                "model_used": model_id,
-                "detected_language": validated.detected_language or language_label,
-                "confidence": validated.confidence,
-                "error": None,
-                "retryable": False,
-            }
-        except ValidationError as ve:
-            last_err = f"Model `{model_id}` JSON failed strict schema ({ve.error_count()} errors)."
-            continue
-        except json.JSONDecodeError:
-            last_err = f"Model `{model_id}` returned invalid JSON."
-            continue
-        except Exception as exc:
-            msg = str(exc)
-            low = msg.lower()
-            if "401" in msg or "invalid api key" in low or "authentication" in low:
-                return {
-                    "ok": False,
-                    "error": "Invalid Groq API Key (HTTP 401). Please update your free key in sidebar or Streamlit secrets.",
-                    "retryable": False,
+                validated = DPRDraftSchema.model_validate(parsed)
+                data = {
+                    "activities": [x.model_dump() for x in validated.activities],
+                    "manpower": [x.model_dump() for x in validated.manpower],
+                    "equipment": [x.model_dump() for x in validated.equipment],
+                    "materials": [x.model_dump() for x in validated.materials],
+                    "delays": [x.model_dump() for x in validated.delays],
+                    "issues": [x.model_dump() for x in validated.issues],
+                    "next_steps": [x.model_dump() for x in validated.next_steps],
+                    "llm_conflicts": [x.model_dump() for x in validated.conflicts],
+                    "llm_missing_fields": list(validated.missing_fields),
                 }
-            if "429" in msg or "rate limit" in low or "quota" in low:
-                last_err = f"`{model_id}` hit free-tier rate limit (HTTP 429)."
-                continue
-            if "404" in msg or "403" in msg or "decommission" in low or "not found" in low or "does not exist" in low:
-                last_err = f"`{model_id}` unavailable on this free-tier key."
-                continue
-            if "timeout" in low or "timed out" in low:
-                last_err = f"`{model_id}` timed out."
-                continue
-            last_err = f"`{model_id}` error: {msg[:180]}"
-            continue
+                data = normalize_extracted_display_values(data)
+                log_event("extract", "success", f"Extracted {len(data['activities'])} activities.", model=model_id)
+                return {
+                    "ok": True,
+                    "data": data,
+                    "model_used": model_id,
+                    "detected_language": validated.detected_language or language_label,
+                    "confidence": validated.confidence,
+                    "error": None,
+                }
+            except (json.JSONDecodeError, ValidationError) as je:
+                log_event("extract", "invalid_json", f"{type(je).__name__}", model=model_id)
+                if json_retries < 1:
+                    json_retries += 1
+                    continue
+                last_user_msg = "Some facts need confirmation (AI returned incomplete JSON). Switching to fallback."
+                break
+            except Exception as exc:
+                code = _get_status_code(exc)
+                req_id = _get_request_id(exc)
+                low = str(exc).lower()
+                if code in (401, 403):
+                    log_event("extract", f"auth_{code}", "Invalid key or permission denied.", model=model_id, request_id=req_id)
+                    return {"ok": False, "error": "AI service unavailable. Your draft is saved. (Check API key in Settings.)", "retryable": False}
+                if code == 429:
+                    log_event("extract", "rate_limit_429", f"Retry {transient_retries + 1}", model=model_id, request_id=req_id)
+                    if transient_retries < MAX_TRANSIENT_RETRIES:
+                        transient_retries += 1
+                        time.sleep(_get_retry_after(exc) or min(6.0, (2 ** transient_retries) + random.uniform(0.2, 0.7)))
+                        continue
+                    last_user_msg = "Service busy. Try again shortly or use fallback."
+                    break
+                if code == 404 or "decommission" in low or "does not exist" in low:
+                    log_event("extract", "model_unavailable", "Rotating to next free-tier model.", model=model_id, request_id=req_id)
+                    last_user_msg = "Selected free model unavailable; trying fallback."
+                    break
+                if (code is not None and 500 <= code < 600) or "timeout" in low or "timed out" in low:
+                    log_event("extract", f"transient_{code or 'timeout'}", f"Retry {transient_retries + 1}", model=model_id, request_id=req_id)
+                    if transient_retries < MAX_TRANSIENT_RETRIES:
+                        transient_retries += 1
+                        time.sleep(min(4.0, (1.5 ** transient_retries) + random.uniform(0.2, 0.6)))
+                        continue
+                    last_user_msg = "Network timeout. Preserved your transcript — retry or use fallback."
+                    break
+                log_event("extract", "error", "Extraction call failed.", model=model_id, request_id=req_id)
+                last_user_msg = "AI extraction failed. Use Retry or Rule-Based Fallback."
+                break
 
-    return {
-        "ok": False,
-        "error": f"All free-tier Groq models unavailable ({last_err}). Switched to offline Rule-Based Fallback Extractor.",
-        "retryable": True,
-    }
-
-
-def _normalize_unit(unit_raw: str) -> str:
-    u = unit_raw.strip().lower()
-    mapping = {
-        "cubic meter": "m³",
-        "cubic meters": "m³",
-        "cubic metre": "m³",
-        "cubic metres": "m³",
-        "cum": "m³",
-        "m3": "m³",
-        "m³": "m³",
-        "cft": "cft",
-        "cubic feet": "cft",
-        "cubic foot": "cft",
-        "sqft": "sqft",
-        "sq ft": "sqft",
-        "square feet": "sqft",
-        "sqm": "m²",
-        "m2": "m²",
-        "m²": "m²",
-        "square meter": "m²",
-        "square meters": "m²",
-        "bag": "bags",
-        "bags": "bags",
-        "ton": "ton",
-        "tons": "ton",
-        "kg": "kg",
-        "kgs": "kg",
-        "liter": "L",
-        "liters": "L",
-        "litre": "L",
-        "litres": "L",
-        "rft": "rft",
-        "meter": "m",
-        "meters": "m",
-        "nos": "nos",
-    }
-    return mapping.get(u, unit_raw.strip())
+    return {"ok": False, "error": last_user_msg, "retryable": True}
 
 
-def fallback_extractor(transcript: str, language_label: str = "Auto-Detect") -> Dict[str, Any]:
+# ==============================================================================
+# 7. OFFLINE RULE-BASED FALLBACK EXTRACTOR (Zero API Key, B06 & B07 Compliant)
+# ==============================================================================
+def fallback_extractor(transcript: str) -> Dict[str, Any]:
     """
-    Deterministic Rule-Based Fallback Extractor (NO API KEY NEEDED!).
-    Uses regex + glossary keywords to extract ONLY explicitly stated facts:
-    activities, quantities, units, locations, manpower, equipment, delays, issues, next steps.
-    Preserves conflicting values instead of silently choosing one.
+    Deterministic regex + glossary extractor (no API key needed).
+    - Extracts ONLY explicitly stated facts; never invents missing values.
+    - Assigns stable activity IDs (ACT-001, ...).
+    - Normalizes English display wording (B06: '2 ghanta' -> '2 hours') while
+      preserving original quotes verbatim.
+    - Preserves conflicting quantities & headcounts instead of choosing one.
     """
     text = (transcript or "").strip()
     if not text:
         return empty_dpr_data()
 
-    # Create a light number-word replaced copy for matching while quoting original
+    # Build normalized matching string keeping original clauses for quotes
     norm_text = text
     for word, digit in NUMBER_WORDS.items():
         if is_rtl_text(word):
@@ -1653,31 +1516,35 @@ def fallback_extractor(transcript: str, language_label: str = "Auto-Detect") -> 
         else:
             norm_text = re.sub(rf"\b{re.escape(word)}\b", digit, norm_text, flags=re.IGNORECASE)
 
-    # Split into rough clauses for localized evidence quotes
     clauses = [c.strip() for c in re.split(r"[\n\.۔;]+", text) if c.strip()]
 
-    def find_quote(pattern: str) -> str:
+    def find_orig_quote(pattern: str) -> str:
         for c in clauses:
-            if re.search(pattern, c, flags=re.IGNORECASE):
+            c_norm = c
+            for w, dg in NUMBER_WORDS.items():
+                if not is_rtl_text(w):
+                    c_norm = re.sub(rf"\b{re.escape(w)}\b", dg, c_norm, flags=re.IGNORECASE)
+                else:
+                    c_norm = c_norm.replace(w, dg)
+            if re.search(pattern, c, re.IGNORECASE) or re.search(pattern, c_norm, re.IGNORECASE):
                 return c[:220]
         return text[:220]
 
-    # --- 1. Location detection (strict: leave None if not stated!) ---
+    # 1. Location (leave None if absent!)
     loc_parts: List[str] = []
     block_m = re.search(r"\b(Block\s+[A-Z0-9-]+|Sector\s+[A-Z0-9-]+|Zone\s+[A-Z0-9-]+|Grid\s+[A-Z0-9-]+|Plot\s+[A-Z0-9-]+)\b", norm_text, re.IGNORECASE)
     if block_m:
         loc_parts.append(block_m.group(1).title())
     floor_m = re.search(r"\b(ground floor|basement|\d+(?:st|nd|rd|th)\s*floor|roof\s*slab)\b", norm_text, re.IGNORECASE)
     if floor_m:
-        fl_raw = floor_m.group(1).strip()
-        fl_clean = re.sub(r"(\d+)(ST|ND|RD|TH)\b", lambda mm: mm.group(1) + mm.group(2).lower(), fl_raw.title())
+        fl_clean = re.sub(r"(\d+)(ST|ND|RD|TH)\b", lambda mm: mm.group(1) + mm.group(2).lower(), floor_m.group(1).title())
         loc_parts.append(fl_clean)
     location_val = ", ".join(loc_parts) if loc_parts else None
 
-    # --- 2. Activity & Quantity detection (preserve multiple/conflicting quantities!) ---
+    # 2. Activities & quantities (preserve conflicts!)
     activity_patterns = [
-        (r"slab.{0,25}concrete|concrete.{0,25}slab|سلیب.{0,20}کنکریٹ", "Slab concrete pouring"),
-        (r"concrete\s*pour\w*|concrete\s+hua|کنکریٹ", "Concrete pouring"),
+        (r"slab.{0,30}concrete|concrete.{0,30}slab|سلیب.{0,20}کنکریٹ", "Slab concrete pouring"),
+        (r"concrete\s*(?:pour\w*|hua|dala\s*gaya)|کنکریٹ", "Concrete pouring"),
         (r"brick\s*work|chunaai|چنائی|masonry", "Brickwork"),
         (r"plaster\w*|پلاسٹر", "Plastering"),
         (r"shutter\w*|formwork|شٹرنگ", "Shuttering / formwork"),
@@ -1690,140 +1557,126 @@ def fallback_extractor(transcript: str, language_label: str = "Auto-Detect") -> 
         (r"\bcolumn\b|کالم", "Column work"),
         (r"\bbeam\b|بیم", "Beam work"),
     ]
-    detected_activity_name: Optional[str] = None
-    detected_activity_quote = ""
-    for pat, name in activity_patterns:
+    det_activity: Optional[str] = None
+    det_quote = ""
+    for pat, label in activity_patterns:
         if re.search(pat, norm_text, re.IGNORECASE):
-            detected_activity_name = name
-            detected_activity_quote = find_quote(pat)
+            det_activity = label
+            det_quote = find_orig_quote(pat)
             break
 
-    qty_pattern = re.compile(
+    qty_pat = re.compile(
         r"(\d+(?:\.\d+)?)\s*(cubic\s*meters?|cubic\s*metres?|cubic\s*feet|cubic\s*foot|square\s*meters?|square\s*feet|sq\s*ft|cum|cft|sqft|sqm|m3|m³|m2|m²|rft|bags?|tons?|kgs?|liters?|litres?)\b",
         re.IGNORECASE,
     )
-    qty_matches = list(qty_pattern.finditer(norm_text))
-
+    qty_matches = list(qty_pat.finditer(norm_text))
     activities: List[Dict[str, Any]] = []
     materials: List[Dict[str, Any]] = []
+    is_done = bool(re.search(r"\b(hua|dala\s*gaya|completed|done|poured|finished)\b|ہوا|مکمل|کیا", norm_text, re.IGNORECASE))
 
     if qty_matches:
         for m in qty_matches:
-            qty_val = float(m.group(1))
-            unit_val = _normalize_unit(m.group(2))
-            snippet = norm_text[max(0, m.start() - 35) : min(len(norm_text), m.end() + 35)].strip()
-            # Separate clear material items (cement bags, steel tons/kg) from progress activity
-            if unit_val in {"bags", "ton", "kg"} and re.search(r"cement|steel|sand|crush|aggregate|simit|سیمنٹ|سریا", snippet, re.IGNORECASE):
-                mat_m = re.search(r"(cement|steel|sand|crush|aggregate|rebar|سیمنٹ|سریا)", snippet, re.IGNORECASE)
+            q_val = float(m.group(1))
+            u_val = normalize_unit_display(m.group(2))
+            orig_quote = find_orig_quote(re.escape(m.group(1)))
+            snippet_n = norm_text[max(0, m.start() - 30) : min(len(norm_text), m.end() + 30)]
+            if u_val in {"bags", "ton", "kg"} and re.search(r"cement|steel|sand|crush|aggregate|rebar|سیمنٹ|سریا", snippet_n, re.IGNORECASE):
+                mm = re.search(r"(cement|steel|sand|crush|aggregate|rebar|سیمنٹ|سریا)", snippet_n, re.IGNORECASE)
                 materials.append(
                     {
-                        "material": mat_m.group(1).title() if mat_m else "Material (Confirm)",
-                        "quantity": qty_val,
-                        "unit": unit_val,
-                        "evidence_quote": snippet,
+                        "material": mm.group(1).title() if mm else "Material (Confirm)",
+                        "quantity": q_val,
+                        "unit": u_val,
+                        "evidence_quote": orig_quote,
                         "provenance": "Source Transcript",
-                        "category": "resource",
                     }
                 )
             else:
-                status_val = "Completed" if re.search(r"\bhua\b|completed|done|poured|finished|ہوا|مکمل|کیا", norm_text, re.IGNORECASE) else "Needs Confirmation"
                 activities.append(
                     {
-                        "activity": detected_activity_name,
+                        "id": next_activity_id(),
+                        "activity": det_activity,
                         "location": location_val,
-                        "quantity": qty_val,
-                        "unit": unit_val,
-                        "status": status_val,
+                        "quantity": q_val,
+                        "planned_quantity": None,
+                        "unit": u_val,
+                        "status": "Completed" if is_done else "Needs Confirmation",
                         "remarks": None,
-                        "evidence_quote": snippet if snippet else detected_activity_quote,
+                        "evidence_quote": orig_quote,
                         "provenance": "Source Transcript",
-                        "category": "activity",
                     }
                 )
-    elif detected_activity_name:
-        status_val = "Completed" if re.search(r"\bhua\b|completed|done|poured|finished|ہوا|مکمل|کیا", norm_text, re.IGNORECASE) else "Needs Confirmation"
+    elif det_activity:
         activities.append(
             {
-                "activity": detected_activity_name,
+                "id": next_activity_id(),
+                "activity": det_activity,
                 "location": location_val,
                 "quantity": None,
+                "planned_quantity": None,
                 "unit": None,
-                "status": status_val,
+                "status": "Completed" if is_done else "Needs Confirmation",
                 "remarks": None,
-                "evidence_quote": detected_activity_quote,
+                "evidence_quote": det_quote,
                 "provenance": "Source Transcript",
-                "category": "activity",
             }
         )
 
-    # --- 3. Manpower detection (English, Roman Urdu, Urdu) ---
-    manpower_patterns = [
-        (r"(\d+)\s*(mazdoor|mazdur|workers?|labour|labor|مزدور)", "Labor / Mazdoor"),
-        (r"(\d+)\s*(mistri|masons?|مستری)", "Mason / Mistri"),
+    # 3. Manpower
+    mp_pats = [
+        (r"(\d+)\s*(mazdoor|mazdur|workers?|labour|labor|مزدور)", "Laborer (Mazdoor)"),
+        (r"(\d+)\s*(mistri|masons?|مستری)", "Mason (Mistri)"),
         (r"(\d+)\s*(helpers?|ہیلپر)", "Helper"),
-        (r"(\d+)\s*(thekedar|contractors?|ٹھیکیدار)", "Contractor / Thekedar"),
+        (r"(\d+)\s*(thekedar|contractors?|ٹھیکیدار)", "Contractor (Thekedar)"),
         (r"(\d+)\s*(carpenters?)", "Carpenter"),
         (r"(\d+)\s*(bar\s*benders?|steel\s*fixers?)", "Bar Bender"),
         (r"(\d+)\s*(electricians?)", "Electrician"),
         (r"(\d+)\s*(plumbers?)", "Plumber"),
-        (r"(\d+)\s*(engineers?)", "Engineer"),
     ]
+    shift_val = "Night" if re.search(r"\bnight\s*shift\b|رات", norm_text, re.IGNORECASE) else ("Day" if re.search(r"\bday\s*shift\b|دن", norm_text, re.IGNORECASE) else None)
     manpower: List[Dict[str, Any]] = []
-    shift_val = None
-    if re.search(r"\bnight\s*shift\b|رات", norm_text, re.IGNORECASE):
-        shift_val = "Night"
-    elif re.search(r"\bday\s*shift\b|morning\s*shift\b|دن", norm_text, re.IGNORECASE):
-        shift_val = "Day"
-
-    for pat, trade_name in manpower_patterns:
+    for pat, trade_name in mp_pats:
         for m in re.finditer(pat, norm_text, re.IGNORECASE):
-            snippet = norm_text[max(0, m.start() - 25) : min(len(norm_text), m.end() + 25)].strip()
             manpower.append(
                 {
                     "trade": trade_name,
                     "headcount": int(m.group(1)),
                     "shift": shift_val,
-                    "evidence_quote": snippet,
+                    "evidence_quote": find_orig_quote(pat),
                     "provenance": "Source Transcript",
-                    "category": "resource",
                 }
             )
 
-    # --- 4. Equipment detection ---
-    equip_patterns = [
+    # 4. Equipment
+    eq_pats = [
         (r"(\d+)\s*(concrete\s*pumps?|pumps?|پمپ)", "Concrete Pump"),
         (r"(\d+)\s*(mixers?|مکسر)", "Concrete Mixer"),
         (r"(\d+)\s*(vibrators?|وائبریٹر)", "Concrete Vibrator"),
         (r"(\d+)\s*(cranes?|کرین)", "Crane"),
         (r"(\d+)\s*(excavators?)", "Excavator"),
         (r"(\d+)\s*(dumpers?|trucks?)", "Dumper Truck"),
-        (r"(\d+)\s*(jcb|backhoes?)", "Backhoe / JCB"),
         (r"(\d+)\s*(generators?|جنریٹر)", "Generator"),
     ]
     equipment: List[Dict[str, Any]] = []
-    for pat, eq_name in equip_patterns:
+    for pat, eq_name in eq_pats:
         for m in re.finditer(pat, norm_text, re.IGNORECASE):
-            snippet = norm_text[max(0, m.start() - 25) : min(len(norm_text), m.end() + 25)].strip()
             equipment.append(
                 {
                     "type": eq_name,
                     "count": int(m.group(1)),
                     "hours": None,
                     "status": "Reported On Site",
-                    "evidence_quote": snippet,
+                    "evidence_quote": find_orig_quote(pat),
                     "provenance": "Source Transcript",
-                    "category": "resource",
                 }
             )
 
-    # --- 5. Delay / Blocker detection ---
+    # 5. Delays (B06: normalized English duration, original phrase preserved in evidence_quote!)
     delays: List[Dict[str, Any]] = []
-    has_delay_kw = bool(re.search(r"delay|stop|band\s*raha|ruka|interrupt|hold|بند\s*رہا|تاخیر|خرابی", norm_text, re.IGNORECASE))
-    if has_delay_kw:
-        dur_m = re.search(r"(\d+(?:\.\d+)?)\s*(ghanta|ghante|ghantay|hours?|hrs?|min|minutes?|گھنٹے|گھنٹہ)", norm_text, re.IGNORECASE)
-        duration_val = f"{dur_m.group(1)} {'hours' if any(k in dur_m.group(2).lower() for k in ['ghant', 'hour', 'hr', 'گھنٹ']) else 'minutes'}" if dur_m else None
-
-        cause_val: Optional[str] = None
+    if re.search(r"delay|stop|band\s*raha|kaam\s*ruka|ruka|interrupt|hold|بند\s*رہا|تاخیر|خرابی", norm_text, re.IGNORECASE):
+        dur_m = re.search(r"(\d+(?:\.\d+)?)\s*(ghanta|ghante|ghantay|ghanton|hours?|hrs?|min|minutes?|گھنٹے|گھنٹہ|منٹ)", norm_text, re.IGNORECASE)
+        dur_en = normalize_duration_en(dur_m.group(0)) if dur_m else None
+        cause_val = None
         if re.search(r"rain|baarish|barish|بارش", norm_text, re.IGNORECASE):
             cause_val = "Rain"
         elif re.search(r"electricity|power|bijli|light|بجلی", norm_text, re.IGNORECASE):
@@ -1832,27 +1685,22 @@ def fallback_extractor(transcript: str, language_label: str = "Auto-Detect") -> 
             cause_val = "Material delivery / shortage"
         elif re.search(r"machine|pump\s*fail|breakdown", norm_text, re.IGNORECASE):
             cause_val = "Equipment breakdown"
-        elif re.search(r"strike|labour\s*short", norm_text, re.IGNORECASE):
-            cause_val = "Labor shortage / stoppage"
-
-        delay_quote = find_quote(r"delay|rain|baarish|electricity|bijli|band\s*raha|بارش|بجلی|گھنٹے|تاخیر")
         delays.append(
             {
-                "activity": detected_activity_name if (location_val and detected_activity_name) else None,
-                "duration": duration_val,
+                "activity": det_activity if (location_val and det_activity) else None,
+                "duration": dur_en,
                 "cause": cause_val,
                 "action": None,
                 "follow_up": None,
-                "evidence_quote": delay_quote,
+                "evidence_quote": find_orig_quote(r"delay|rain|barish|baarish|electricity|bijli|band\s*raha|ruka|بارش|بجلی|گھنٹے|تاخیر"),
                 "provenance": "Source Transcript",
-                "category": "delay",
             }
         )
 
-    # --- 6. Quality / Safety / Other Issues (NO certification) ---
+    # 6. Issues / Safety observations (NO certification)
     issues: List[Dict[str, Any]] = []
-    if re.search(r"\b(crack|leakage|water\s*log|ppe|helmet|hazard|unsafe|damage|honeycomb|shortage|missing)\b", norm_text, re.IGNORECASE):
-        q = find_quote(r"crack|leakage|water\s*log|ppe|helmet|hazard|unsafe|damage|honeycomb|shortage|missing")
+    if re.search(r"\b(crack|leakage|water\s*log|ppe|helmet|hazard|unsafe|damage|honeycomb|shortage)\b", norm_text, re.IGNORECASE):
+        q = find_orig_quote(r"crack|leakage|water\s*log|ppe|helmet|hazard|unsafe|damage|honeycomb|shortage")
         issues.append(
             {
                 "observation": q,
@@ -1863,26 +1711,17 @@ def fallback_extractor(transcript: str, language_label: str = "Auto-Detect") -> 
                 "responsible": None,
                 "evidence_quote": q,
                 "provenance": "Source Transcript",
-                "category": "issue",
             }
         )
 
-    # --- 7. Next-Day Plan detection ---
+    # 7. Next-Day Plan
     next_steps: List[Dict[str, Any]] = []
-    next_m = re.search(r"\b(kal|tomorrow|next\s*day)\b([^.۔\n]*)", text, re.IGNORECASE)
-    if next_m:
-        plan_text = f"{next_m.group(0).strip()}"
-        next_steps.append(
-            {
-                "planned_activity": plan_text,
-                "dependency": None,
-                "evidence_quote": plan_text,
-                "provenance": "Source Transcript",
-                "category": "next-step",
-            }
-        )
+    nm = re.search(r"\b(kal|tomorrow|next\s*day)\b([^.۔\n]*)", text, re.IGNORECASE)
+    if nm:
+        plan_q = nm.group(0).strip()
+        next_steps.append({"planned_activity": plan_q, "dependency": None, "evidence_quote": plan_q, "provenance": "Source Transcript"})
 
-    return {
+    data = {
         "activities": activities,
         "manpower": manpower,
         "equipment": equipment,
@@ -1893,6 +1732,64 @@ def fallback_extractor(transcript: str, language_label: str = "Auto-Detect") -> 
         "llm_conflicts": [],
         "llm_missing_fields": [],
     }
+    return normalize_extracted_display_values(data)
+
+
+# ==============================================================================
+# 8. DETERMINISTIC VALIDATION, CONFLICTS (F04), CLARIFICATION (F03), PHOTO AI (F02)
+# ==============================================================================
+def detect_conflicts(dpr_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """F04: Detect conflicting values for the same activity quantity or manpower trade (preserves BOTH!)."""
+    conflicts: List[Dict[str, Any]] = []
+
+    qty_groups: Dict[str, List[Tuple[int, str, str]]] = {}
+    for idx, act in enumerate(dpr_data.get("activities", [])):
+        name = (act.get("activity") or "").strip()
+        qty = act.get("quantity")
+        unit = (act.get("unit") or "").strip()
+        if name and qty is not None:
+            key = re.sub(r"\s+", " ", name.lower())
+            qty_groups.setdefault(key, []).append((idx, f"{qty:g} {unit}".strip(), str(act.get("evidence_quote") or "")))
+
+    for key, entries in qty_groups.items():
+        distinct = sorted(set(e[1] for e in entries))
+        if len(distinct) > 1:
+            conflicts.append(
+                {
+                    "id": f"CONF-ACT-{key}",
+                    "kind": "activity",
+                    "target": key,
+                    "label": f"Activity Quantity: {key.title()}",
+                    "values": distinct,
+                    "indices": [e[0] for e in entries],
+                    "quotes": [e[2] for e in entries if e[2]],
+                }
+            )
+
+    mp_groups: Dict[str, List[Tuple[int, str, str]]] = {}
+    for idx, mp in enumerate(dpr_data.get("manpower", [])):
+        trade = (mp.get("trade") or "").strip()
+        hc = mp.get("headcount")
+        if trade and hc is not None:
+            key = re.sub(r"\s+", " ", trade.lower())
+            mp_groups.setdefault(key, []).append((idx, str(int(hc)), str(mp.get("evidence_quote") or "")))
+
+    for key, entries in mp_groups.items():
+        distinct = sorted(set(e[1] for e in entries), key=lambda x: int(x))
+        if len(distinct) > 1:
+            conflicts.append(
+                {
+                    "id": f"CONF-MP-{key}",
+                    "kind": "manpower",
+                    "target": key,
+                    "label": f"Manpower Headcount: {key.title()}",
+                    "values": distinct,
+                    "indices": [e[0] for e in entries],
+                    "quotes": [e[2] for e in entries if e[2]],
+                }
+            )
+
+    return conflicts
 
 
 def validate_report(
@@ -1900,410 +1797,186 @@ def validate_report(
     dpr_data: Dict[str, Any],
     photos: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """
-    Stage E: Deterministic Python Rule-Based Validation (FR-11 & FR-12).
-    Flags:
-      - Missing Required vs Optional metadata fields
-      - Quantity without unit / Unit without quantity / Quantity without activity
-      - Unit mismatch (e.g., concrete pouring measured in m²/sqft)
-      - Conflicting quantities for the same activity (PRESERVES BOTH values!)
-      - Conflicting headcounts for the same trade (PRESERVES BOTH values!)
-      - Delays missing affected activity, duration, or stated cause
-      - Unassigned photos in Unassigned Photo Bucket
-    """
+    """Deterministic Python checks distinguishing Required vs Optional and flagging conflicts."""
     flags: List[Dict[str, Any]] = []
     fid = 1
 
-    def add_flag(
-        severity: str,
-        ftype: str,
-        field: str,
-        message: str,
-        suggestion: str,
-        required: bool = True,
-    ) -> None:
+    def add(severity: str, ftype: str, field: str, message: str, required: bool = True, target_kind: str = "other", row_idx: int = -1) -> None:
         nonlocal fid
         flags.append(
             {
                 "id": f"FLAG-{fid:02d}",
-                "severity": severity,  # "error" | "warning" | "info"
-                "type": ftype,  # "Conflict" | "Missing" | "Unit Mismatch" | "Photo" | "Ambiguous"
+                "severity": severity,
+                "type": ftype,
                 "field": field,
                 "message": message,
-                "suggestion": suggestion,
                 "required": required,
+                "target_kind": target_kind,
+                "row_idx": row_idx,
             }
         )
         fid += 1
 
-    # 1. Metadata checks (Required vs Optional)
-    for key, label in [
-        ("project_name", "Project Name"),
-        ("site_location", "Site / Location"),
-        ("prepared_by", "Prepared By"),
-    ]:
-        if not str(project_meta.get(key, "")).strip():
-            add_flag("warning", "Missing", f"Header: {label}", f"Required field '{label}' is empty.", f"Enter {label} in New Report / Header.", required=True)
+    # Header checks (B02)
+    for k, msg in validate_header_fields(project_meta).items():
+        label = k.replace("_", " ").title()
+        add("error", "Missing", f"Header: {label}", msg, required=True, target_kind=f"header_{k}")
 
-    if not str(project_meta.get("weather", "")).strip():
-        add_flag("info", "Missing", "Header: Weather", "Optional Weather field is not provided (will display 'Not Reported').", "Add weather only if verified.", required=False)
+    if not str(project_meta.get("weather") or "").strip():
+        add("info", "Missing", "Header: Weather", "Optional — will display 'Not Reported' unless provided.", required=False)
 
     activities = dpr_data.get("activities", [])
     manpower = dpr_data.get("manpower", [])
     equipment = dpr_data.get("equipment", [])
     delays = dpr_data.get("delays", [])
 
-    # 2. Activity checks
     if not activities:
-        add_flag("warning", "Missing", "Work Progress", "No work activities extracted yet.", "Record/type a site update or add an activity manually.", required=True)
+        add("warning", "Missing", "Work Progress", "No work activities added yet.", required=True)
 
-    qty_by_activity: Dict[str, List[Tuple[str, Optional[str]]]] = {}
-    for idx, act in enumerate(activities, 1):
-        name = (act.get("activity") or "").strip()
-        loc = (act.get("location") or "").strip()
-        qty = act.get("quantity")
-        unit = (act.get("unit") or "").strip()
-
-        if qty is not None and not name:
-            add_flag("error", "Missing", f"Activity #{idx}", f"Quantity ({qty} {unit}) is reported but Activity description is missing.", "Specify which construction activity this quantity belongs to.", required=True)
-        if name and qty is None:
-            add_flag("warning", "Missing", f"Activity #{idx} ({name})", f"Missing quantity for '{name}'. Marked as 'Needs Confirmation' (no number invented).", "Confirm executed quantity or leave blank if not measurable.", required=True)
+    for i, a in enumerate(activities):
+        nm = (a.get("activity") or "").strip()
+        loc = (a.get("location") or "").strip()
+        qty = a.get("quantity")
+        unit = (a.get("unit") or "").strip()
+        if qty is not None and not nm:
+            add("error", "Missing", f"Activity #{i + 1}", f"Quantity ({qty:g} {unit}) lacks an activity description.", required=True, target_kind="activity_name", row_idx=i)
+        if nm and qty is None:
+            add("warning", "Missing", f"Activity #{i + 1} ({nm})", f"Quantity missing for '{nm}' (not invented).", required=True, target_kind="activity_qty", row_idx=i)
         if qty is not None and not unit:
-            add_flag("error", "Missing", f"Activity #{idx} ({name or 'Unknown'})", f"Quantity ({qty}) has NO unit.", "Add explicit unit (e.g., m³, cft, sqft, m²).", required=True)
-        if name and not loc:
-            add_flag("warning", "Missing", f"Activity #{idx} ({name})", f"Work location / structural element not stated for '{name}'.", "Specify block, floor, zone, or grid reference.", required=True)
+            add("error", "Missing", f"Activity #{i + 1} ({nm or 'Unknown'})", f"Quantity ({qty:g}) has no unit.", required=True, target_kind="activity_unit", row_idx=i)
+        if nm and not loc:
+            add("warning", "Missing", f"Activity #{i + 1} ({nm})", f"Work location / floor not stated for '{nm}'.", required=True, target_kind="activity_loc", row_idx=i)
+        # Unit mismatch
+        if nm and unit:
+            ln, lu = nm.lower(), unit.lower()
+            if any(k in ln for k in ("concrete", "pcc", "rcc", "excavation", "backfill")) and lu in {"m²", "m2", "sqft", "sqm"}:
+                add("error", "Unit Mismatch", f"Activity #{i + 1} ({nm})", f"Volume activity uses area unit '{unit}'.", required=True, target_kind="activity_unit", row_idx=i)
+            if any(k in ln for k in ("plaster", "painting", "tiling")) and lu in {"m³", "m3", "cum", "cft", "l"}:
+                add("error", "Unit Mismatch", f"Activity #{i + 1} ({nm})", f"Area activity uses non-area unit '{unit}'.", required=True, target_kind="activity_unit", row_idx=i)
 
-        # Unit mismatch check (deterministic!)
-        if name and unit:
-            low_name = name.lower()
-            low_unit = unit.lower()
-            if any(k in low_name for k in ["concrete", "pcc", "rcc", "excavation", "backfill"]) and low_unit in {"m²", "m2", "sqm", "sqft", "sq ft"}:
-                add_flag("error", "Unit Mismatch", f"Activity #{idx} ({name})", f"Volume activity '{name}' uses area unit '{unit}'.", "Verify whether unit should be m³ / cft or keep as stated with remark.", required=True)
-            if any(k in low_name for k in ["plaster", "painting", "tiling"]) and low_unit in {"m³", "m3", "cum", "cft", "l", "liter"}:
-                add_flag("error", "Unit Mismatch", f"Activity #{idx} ({name})", f"Area activity '{name}' uses non-area unit '{unit}'.", "Confirm unit (expected m² / sqft).", required=True)
+    for i, m in enumerate(manpower):
+        if not (m.get("trade") or "").strip():
+            add("warning", "Missing", f"Manpower #{i + 1}", f"Headcount ({m.get('headcount')}) has no trade specified.", required=True)
+        if (m.get("trade") or "").strip() and m.get("headcount") is None:
+            add("warning", "Missing", f"Manpower #{i + 1} ({m.get('trade')})", "Headcount missing.", required=True)
 
-        if name and qty is not None:
-            norm_key = re.sub(r"\s+", " ", name.lower()).strip()
-            qty_by_activity.setdefault(norm_key, []).append((f"{qty} {unit}".strip(), act.get("location")))
+    for i, e in enumerate(equipment):
+        if e.get("type") and not e.get("hours"):
+            add("info", "Missing", f"Equipment #{i + 1} ({e.get('type')})", "Operating hours not stated (optional).", required=False)
 
-    # Conflict check: different quantities for same activity (preserve BOTH!)
-    for norm_key, vals in qty_by_activity.items():
-        distinct = sorted(set(v[0] for v in vals))
-        if len(distinct) > 1:
-            add_flag(
-                "error",
-                "Conflict",
-                f"Activity: {norm_key.title()}",
-                f"CONFLICTING QUANTITIES detected — BOTH preserved: {'  vs  '.join(distinct)}. Never silently pick one!",
-                "Review source transcript quotes and confirm the verified quantity with site engineer.",
-                required=True,
-            )
-
-    # 3. Manpower checks & conflict detection
-    trade_counts: Dict[str, List[int]] = {}
-    for idx, mp in enumerate(manpower, 1):
-        trade = (mp.get("trade") or "").strip()
-        hc = mp.get("headcount")
-        if not trade:
-            add_flag("warning", "Missing", f"Manpower #{idx}", f"Headcount ({hc}) reported without trade/category.", "Specify trade (e.g., Mazdoor, Mistri, Total Crew).", required=True)
-        if trade and hc is None:
-            add_flag("warning", "Missing", f"Manpower #{idx} ({trade})", f"Headcount missing for '{trade}'.", "Enter confirmed worker count.", required=True)
-        if trade and hc is not None:
-            trade_counts.setdefault(trade.lower(), []).append(int(hc))
-
-    for trade_key, counts in trade_counts.items():
-        distinct_c = sorted(set(counts))
-        if len(distinct_c) > 1:
-            add_flag(
-                "error",
-                "Conflict",
-                f"Manpower: {trade_key.title()}",
-                f"CONFLICTING HEADCOUNTS detected — BOTH preserved: {'  vs  '.join(str(x) for x in distinct_c)}.",
-                "Verify which count is total site manpower vs trade-specific crew.",
-                required=True,
-            )
-
-    # 4. Equipment optional checks
-    for idx, eq in enumerate(equipment, 1):
-        if eq.get("type") and not eq.get("hours"):
-            add_flag("info", "Missing", f"Equipment #{idx} ({eq.get('type')})", "Operating hours not stated (optional).", "Add operating hours/status if available.", required=False)
-
-    # 5. Delay checks
-    for idx, dl in enumerate(delays, 1):
+    for i, dl in enumerate(delays):
         if not (dl.get("activity") or "").strip():
-            add_flag("warning", "Missing", f"Delay #{idx}", "Reported delay is NOT explicitly linked to an affected activity.", "Confirm which activity was delayed or stopped.", required=True)
+            add("warning", "Missing", f"Delay #{i + 1}", "Affected activity is not explicitly linked to this delay.", required=True, target_kind="delay_activity", row_idx=i)
         if not (dl.get("duration") or "").strip():
-            add_flag("warning", "Missing", f"Delay #{idx}", "Delay duration is missing / not stated.", "Confirm how long work was affected.", required=True)
+            add("warning", "Missing", f"Delay #{i + 1}", "Delay duration is missing.", required=True, target_kind="delay_duration", row_idx=i)
         if not (dl.get("cause") or "").strip():
-            add_flag("warning", "Missing", f"Delay #{idx}", "Stated cause for delay is missing.", "Record stated reason only (do not assume).", required=True)
+            add("warning", "Missing", f"Delay #{i + 1}", "Stated cause for delay is missing.", required=True, target_kind="delay_cause", row_idx=i)
 
-    # 6. LLM-detected conflicts preserved verbatim
-    for lc in dpr_data.get("llm_conflicts", []):
-        vals_str = " vs ".join(lc.get("values", [])) if lc.get("values") else lc.get("description", "")
-        add_flag(
-            "error",
-            "Conflict",
-            lc.get("field") or "Source Conflict",
-            f"AI Conflict Flag: {lc.get('description') or vals_str}",
-            "Resolve manually in Review & Validate step — both values preserved.",
-            required=True,
-        )
+    # F04 Conflicts (ALWAYS blocking Approval!)
+    for cf in detect_conflicts(dpr_data):
+        add("error", "Conflict", cf["label"], f"Conflicting values preserved: {' vs '.join(cf['values'])}. Resolve in Review before approval.", required=True, target_kind="conflict")
 
-    # 7. Photo Association check (FR-07)
-    unassigned = [p for p in photos if not p.get("activity_ref") or p.get("activity_ref") == "Unassigned Photo Bucket"]
-    if unassigned:
-        add_flag(
-            "info",
-            "Photo",
-            "Photographic Record",
-            f"{len(unassigned)} photo(s) currently in 'Unassigned Photo Bucket'.",
-            "Assign each photo to an activity via dropdown in Review & Validate.",
-            required=False,
-        )
+    # Live unassigned photo count (B07)
+    unassigned_cnt = sum(1 for p in photos if (p.get("activity_id") or UNASSIGNED_ID) == UNASSIGNED_ID)
+    if unassigned_cnt:
+        add("info", "Photo", "Photographic Record", f"{unassigned_cnt} photo(s) unassigned.", required=False)
 
     return flags
 
 
-def generate_clarification_questions(
-    flags: List[Dict[str, Any]],
-    dpr_data: Dict[str, Any],
-    language_label: str = "English",
-) -> List[Dict[str, str]]:
+def suggest_activity_for_photo(photo: Dict[str, Any], activities: List[Dict[str, Any]]) -> Optional[Dict[str, str]]:
     """
-    Bounded Clarification Loop (max 3 rounds):
-    Generate targeted, plain-language questions ONLY from detected gaps/conflicts.
-    Supports English + Urdu / Roman Urdu prompts.
+    F02: Lightweight, transparent keyword suggestion matching photo filename/caption
+    to an activity. NEVER auto-assigns — user must explicitly click Confirm!
     """
-    questions: List[Dict[str, str]] = []
-    use_ur = language_label in {"Urdu", "Saraiki", "Kashmiri"}
-
-    for fl in flags:
-        if not fl.get("required", True):
-            continue
-        fld = fl["field"]
-        ftype = fl["type"]
-        if ftype == "Conflict":
-            target_kind = "conflict"
-            q_text = (
-                f"تضاد ملا ({fld}): {fl['message']} — براہ کرم درست قدر کی تصدیق کریں یا دونوں محفوظ رکھیں۔"
-                if use_ur
-                else f"Conflict in {fld}: {fl['message']} Which value is verified by the site engineer?"
-            )
-        elif "location" in fl["message"].lower():
-            target_kind = "location"
-            q_text = (
-                f"({fld}) کے لیے کام کی جگہ / بلاک / فلور نہیں بتایا گیا۔ براہ کرم درست لوکیشن لکھیں؟"
-                if use_ur
-                else f"No work location was stated for {fld}. Which block, floor, zone, or structural element does it relate to?"
-            )
-        elif "unit" in fl["message"].lower() or ftype == "Unit Mismatch":
-            target_kind = "unit"
-            q_text = (
-                f"({fld}) کی یونٹ درست نہیں یا غائب ہے۔ درست پیمائش کی اکائی کیا ہے (مثلاً m³, cft, sqft)؟"
-                if use_ur
-                else f"Please confirm the correct unit for {fld} (e.g., m³, cft, sqft, m²)."
-            )
-        elif "quantity" in fl["message"].lower():
-            target_kind = "quantity"
-            q_text = (
-                f"({fld}) کی مقدار نہیں بتائی گئی۔ براہ کرم مکمل شدہ مقدار بتائیں؟"
-                if use_ur
-                else f"What executed quantity should be recorded for {fld}? (Leave blank if not yet measured.)"
-            )
-        elif "affected activity" in fl["message"].lower() or fld.startswith("Delay"):
-            target_kind = "delay"
-            q_text = (
-                f"تاخیر ({fld}) سے کون سی سرگرمی متاثر ہوئی، کتنی دیر کے لیے، اور کیا وجہ تھی؟"
-                if use_ur
-                else f"For {fld}: Which activity was affected and was work fully stopped or partially impacted?"
-            )
-        elif fld.startswith("Header:"):
-            target_kind = "header"
-            q_text = (
-                f"رپورٹ ہیڈر کی معلومات غائب ہے: {fld.replace('Header: ', '')} لکھیں؟"
-                if use_ur
-                else f"Please provide missing required report field: {fld.replace('Header: ', '')}."
-            )
-        else:
-            target_kind = "other"
-            q_text = f"Please confirm details for {fld}: {fl['message']}"
-
-        questions.append(
-            {
-                "flag_id": fl["id"],
-                "field": fld,
-                "type": ftype,
-                "target_kind": target_kind,
-                "question": q_text,
-            }
-        )
-        if len(questions) >= 6:  # Keep loop tightly bounded & easy on mobile
-            break
-
-    return questions
+    if not activities:
+        return None
+    hay = f"{photo.get('filename', '')} {photo.get('caption', '')}".lower()
+    if not hay.strip():
+        return None
+    kw_groups = ["slab", "concrete", "pour", "brick", "masonry", "plaster", "shutter", "formwork", "steel", "rebar", "excavat", "column", "beam", "curing", "pump"]
+    best = None
+    best_score = 0
+    for a in activities:
+        target = f"{a.get('activity') or ''} {a.get('location') or ''}".lower()
+        score = sum(1 for kw in kw_groups if kw in hay and kw in target)
+        # Direct word overlap bonus
+        words = [w for w in re.findall(r"[a-z]{4,}", target) if w in hay]
+        score += len(set(words))
+        if score > best_score:
+            best_score = score
+            best = a
+    if best and best_score >= 1:
+        return {"id": best["id"], "label": format_activity_label(best)}
+    return None
 
 
-def apply_clarification_answers(answers: Dict[str, str], questions: List[Dict[str, str]]) -> int:
-    """Incorporate user answers cleanly into project_meta / dpr_data and mark provenance User-Edited."""
-    updated = 0
-    meta = st.session_state["project_meta"]
-    d = st.session_state["dpr_data"]
-
-    for q in questions:
-        ans = (answers.get(q["flag_id"], "") or "").strip()
-        if not ans:
-            continue
-        fld = q["field"]
-        if fld == "Header: Project Name":
-            meta["project_name"] = ans
-            updated += 1
-        elif fld == "Header: Site / Location":
-            meta["site_location"] = ans
-            updated += 1
-        elif fld == "Header: Prepared By":
-            meta["prepared_by"] = ans
-            updated += 1
-        elif fld.startswith("Activity #"):
-            idx_m = re.search(r"#(\d+)", fld)
-            if idx_m:
-                i = int(idx_m.group(1)) - 1
-                if 0 <= i < len(d["activities"]):
-                    act = d["activities"][i]
-                    kind = q.get("target_kind", "")
-                    if kind == "location" or "location" in q["question"].lower():
-                        act["location"] = ans
-                    elif kind == "unit" or "unit" in q["question"].lower():
-                        act["unit"] = _normalize_unit(ans)
-                    elif kind == "quantity" or "quantity" in q["question"].lower():
-                        num_m = re.search(r"(\d+(?:\.\d+)?)\s*([a-zA-Z³²]+)?", ans)
-                        if num_m:
-                            act["quantity"] = float(num_m.group(1))
-                            if num_m.group(2):
-                                act["unit"] = _normalize_unit(num_m.group(2))
-                        else:
-                            act["remarks"] = ((act.get("remarks") or "") + f" | Clarification: {ans}").strip(" |")
-                    else:
-                        act["activity"] = act.get("activity") or ans
-                    act["provenance"] = "User-Edited"
-                    updated += 1
-        elif fld.startswith("Delay #"):
-            idx_m = re.search(r"#(\d+)", fld)
-            if idx_m:
-                i = int(idx_m.group(1)) - 1
-                if 0 <= i < len(d["delays"]):
-                    dl = d["delays"][i]
-                    if not dl.get("activity"):
-                        dl["activity"] = ans
-                    else:
-                        dl["action"] = ((dl.get("action") or "") + f" {ans}").strip()
-                    dl["provenance"] = "User-Edited"
-                    updated += 1
-        elif q["type"] == "Conflict":
-            # Record resolution remark without deleting audit history
-            if fld.lower().startswith("activity:"):
-                target = fld.split(":", 1)[1].strip().lower()
-                num_m = re.search(r"(\d+(?:\.\d+)?)\s*([a-zA-Z³²]+)?", ans)
-                if num_m:
-                    new_q = float(num_m.group(1))
-                    new_u = _normalize_unit(num_m.group(2)) if num_m.group(2) else None
-                    kept = None
-                    others = []
-                    for act in d["activities"]:
-                        if (act.get("activity") or "").strip().lower() == target:
-                            if kept is None:
-                                kept = act
-                            else:
-                                others.append(act)
-                    if kept is not None:
-                        prev_vals = [f"{kept.get('quantity')} {kept.get('unit') or ''}".strip()] + [
-                            f"{o.get('quantity')} {o.get('unit') or ''}".strip() for o in others
-                        ]
-                        kept["quantity"] = new_q
-                        if new_u:
-                            kept["unit"] = new_u
-                        kept["remarks"] = f"Resolved from conflicting values ({' vs '.join(prev_vals)}) -> engineer confirmed {ans}"
-                        kept["provenance"] = "User-Edited"
-                        d["activities"] = [a for a in d["activities"] if a not in others]
-                        updated += 1
-            elif fld.lower().startswith("manpower:"):
-                target = fld.split(":", 1)[1].strip().lower()
-                num_m = re.search(r"(\d+)", ans)
-                if num_m:
-                    new_c = int(num_m.group(1))
-                    kept_m = None
-                    others_m = []
-                    for mp in d["manpower"]:
-                        if (mp.get("trade") or "").strip().lower() == target:
-                            if kept_m is None:
-                                kept_m = mp
-                            else:
-                                others_m.append(mp)
-                    if kept_m is not None:
-                        kept_m["headcount"] = new_c
-                        kept_m["provenance"] = "User-Edited"
-                        d["manpower"] = [m for m in d["manpower"] if m not in others_m]
-                        updated += 1
-
-    return updated
+def format_activity_label(act: Dict[str, Any]) -> str:
+    """Human-readable label derived dynamically from a stable-ID activity dict (B07)."""
+    aid = act.get("id") or "ACT"
+    nm = act.get("activity") or "Unnamed Activity"
+    loc = f" • {act['location']}" if act.get("location") else ""
+    qty = f" ({act['quantity']:g} {act.get('unit') or ''})".strip() if act.get("quantity") is not None else ""
+    return f"[{aid}] {nm}{loc} {qty}".strip()
 
 
+def get_activity_by_id(aid: str) -> Optional[Dict[str, Any]]:
+    if not aid or aid == UNASSIGNED_ID:
+        return None
+    for a in st.session_state["dpr_data"].get("activities", []):
+        if a.get("id") == aid:
+            return a
+    return None
+
+
+# ==============================================================================
+# 9. DEMO SAMPLES (Page 7 Audit Demo Story + Urdu Mixed + Conflict Test)
+# ==============================================================================
 def generate_placeholder_photo(title: str, subtitle: str, accent_rgb: Tuple[int, int, int]) -> bytes:
-    """Create a realistic synthetic demo construction placeholder image (PNG bytes) via Pillow."""
-    w, h = 800, 520
-    img = Image.new("RGB", (w, h), (226, 236, 245))
+    """Generate clean demo placeholder PNG with Pillow (clearly stamped as demo)."""
+    w, h = 800, 500
+    img = Image.new("RGB", (w, h), (228, 236, 244))
     draw = ImageDraw.Draw(img)
-
-    # Sky gradient background
     for y in range(h):
-        ratio = y / h
-        r = int(210 - 90 * ratio)
-        g = int(228 - 90 * ratio)
-        b = int(245 - 85 * ratio)
+        r = int(222 - 70 * (y / h))
+        g = int(234 - 70 * (y / h))
+        b = int(246 - 65 * (y / h))
         draw.line([(0, y), (w, y)], fill=(r, g, b))
-
-    # Stylized concrete slab deck & rebar grid
-    draw.rectangle([0, 295, w, h], fill=(148, 156, 166))
-    for gx in range(0, w, 55):
-        draw.line([(gx, 295), (gx - 60, h)], fill=(108, 118, 128), width=3)
-    for gy in range(320, h, 38):
-        draw.line([(0, gy), (w, gy)], fill=(120, 128, 138), width=2)
-
-    # Stylized structural columns / formwork
-    for cx in [120, 320, 520, 680]:
-        draw.rectangle([cx, 155, cx + 32, 315], fill=(95, 110, 125), outline=(60, 72, 85), width=2)
-    draw.rectangle([90, 135, 730, 162], fill=accent_rgb)
-
-    # Warning stripe banner at bottom
-    draw.rectangle([0, h - 108, w, h], fill=(15, 32, 39))
-    draw.rectangle([0, h - 114, w, h - 108], fill=accent_rgb)
-
-    font_lg = ImageFont.load_default()
-    draw.text((28, 24), "DEMO SAMPLE PHOTO — NOT REAL SITE EVIDENCE", fill=(15, 32, 39), font=font_lg)
-    draw.text((28, h - 88), title, fill=(255, 255, 255), font=font_lg)
-    draw.text((28, h - 58), subtitle, fill=(200, 220, 235), font=font_lg)
-    draw.text((28, h - 30), f"Generated: {dt.date.today().isoformat()} | PakAngels Cohort 12 MVP", fill=(255, 180, 120), font=font_lg)
-
+    draw.rectangle([0, 285, w, h], fill=(154, 165, 177))
+    for gx in range(0, w, 56):
+        draw.line([(gx, 285), (gx - 55, h)], fill=(116, 128, 140), width=3)
+    for cx in [115, 315, 515, 680]:
+        draw.rectangle([cx, 150, cx + 30, 305], fill=(90, 108, 124))
+    draw.rectangle([85, 130, 735, 155], fill=accent_rgb)
+    draw.rectangle([0, h - 102, w, h], fill=(18, 43, 61))
+    draw.rectangle([0, h - 108, w, h - 102], fill=accent_rgb)
+    f = ImageFont.load_default()
+    draw.text((24, 20), "DEMO SAMPLE PHOTO — NOT REAL SITE EVIDENCE", fill=(18, 43, 61), font=f)
+    draw.text((24, h - 82), title, fill=(255, 255, 255), font=f)
+    draw.text((24, h - 56), subtitle, fill=(203, 213, 225), font=f)
+    draw.text((24, h - 30), f"SiteReport AI • {dt.date.today().isoformat()}", fill=(249, 115, 22), font=f)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
 
 
-def load_demo_sample(preset: str = "prompt") -> None:
-    """FR-18: One-click realistic demo loader (works 100% offline with zero API key!)."""
+def load_demo_preset(preset: str = "audit_demo") -> None:
+    """Load clearly labeled preloaded demo scenario (offline, zero API key needed)."""
     today = dt.date.today()
-    p1 = generate_placeholder_photo(
-        "Site Photo 1 — Concrete Slab Deck & Formwork",
-        "Demo placeholder image for Activity association & PDF export test",
-        (255, 107, 53),
-    )
-    p2 = generate_placeholder_photo(
-        "Site Photo 2 — Concrete Pump & Rain Delay View",
-        "Demo placeholder image showing site conditions",
-        (0, 137, 123),
-    )
+    st.session_state["activity_seq"] = 1
+    st.session_state["approval_status"] = "Draft"
+    st.session_state["approval_timestamp"] = ""
+    st.session_state["approved_fingerprint"] = ""
+    st.session_state["confirm_eng_ack"] = False
+    st.session_state["approval_reset_notice"] = ""
+    st.session_state["clarification_round"] = 0
+    st.session_state["clarification_history"] = []
+    st.session_state["last_api_error"] = None
+    st.session_state["revision_no"] = 1
 
-    if preset == "prompt":
-        transcript = "Aaj Block A me 2nd floor ki slab ka concrete hua, 45 cubic meter, 12 mazdoor, 2 mistri, 1 pump, rain ki wajah se 2 ghanta delay hua"
+    if preset == "audit_demo":
+        # Exact demo story from Audit Report Page 7!
+        tr = "Aaj Block A ki second floor slab mein 45 cubic meter concrete dala gaya. 12 mazdoor, 2 mistri aur 1 concrete pump tha. Barish ki wajah se 2 ghantay kaam ruka."
         st.session_state["project_meta"] = {
             "project_name": "Aspire Commercial Plaza",
             "site_location": "Block A, Gulberg III, Lahore",
@@ -2311,19 +1984,17 @@ def load_demo_sample(preset: str = "prompt") -> None:
             "report_no": make_report_no(today, 1),
             "prepared_by": "Engr. Usama Khalil",
             "reviewed_by": "Engr. Muhammad Waqar",
-            "weather": "Rainy / Overcast (reported during pour)",
+            "weather": "Rainy (reported during slab pour)",
         }
         st.session_state["selected_language"] = "Urdu"
         st.session_state["detected_language"] = "Urdu-English Mixed (Roman Urdu)"
-        st.session_state["transcript_confidence"] = "Demo Sample"
-        st.session_state["dpr_data"] = fallback_extractor(transcript, "Urdu")
-        # Add realistic next-day note only explicitly left blank to keep honesty strict!
-
-    elif preset == "prd_urdu":
-        transcript = "آج 30 cubic meter concrete pour کیا، 12 مزدور کام کر رہے تھے، لیکن بجلی کی خرابی کی وجہ سے دو گھنٹے کام بند رہا۔"
+        photo_caption_1 = "Slab concrete deck pour — Block A"
+        photo_caption_2 = "Concrete pump setup during rain stoppage"
+    elif preset == "urdu_missing":
+        tr = "آج 30 cubic meter concrete pour کیا، 12 مزدور کام کر رہے تھے، لیکن بجلی کی خرابی کی وجہ سے دو گھنٹے کام بند رہا۔"
         st.session_state["project_meta"] = {
-            "project_name": "Sample Building Project (PRD Appendix A)",
-            "site_location": "",  # Intentionally missing to demonstrate Missing flag!
+            "project_name": "Sample Building Project",
+            "site_location": "Main Site, Karachi",
             "report_date": today,
             "report_no": make_report_no(today, 2),
             "prepared_by": "Engr. Kapel Dev",
@@ -2332,11 +2003,10 @@ def load_demo_sample(preset: str = "prompt") -> None:
         }
         st.session_state["selected_language"] = "Urdu"
         st.session_state["detected_language"] = "Urdu + English (Mixed Script)"
-        st.session_state["transcript_confidence"] = "Demo Sample"
-        st.session_state["dpr_data"] = fallback_extractor(transcript, "Urdu")
-
-    elif preset == "conflict":
-        transcript = (
+        photo_caption_1 = "Concrete pour reference"
+        photo_caption_2 = "Site overview"
+    else:  # conflict
+        tr = (
             "Morning update: Block B ground floor slab concrete pouring 45 cubic meter completed, 12 mazdoor working, 1 pump. "
             "Afternoon update: Supervisor said slab concrete pouring 38 cubic meter completed, 15 mazdoor present. "
             "Electricity failure caused 2 hours delay."
@@ -2352,161 +2022,130 @@ def load_demo_sample(preset: str = "prompt") -> None:
         }
         st.session_state["selected_language"] = "English"
         st.session_state["detected_language"] = "English"
-        st.session_state["transcript_confidence"] = "Demo Sample"
-        st.session_state["dpr_data"] = fallback_extractor(transcript, "English")
+        photo_caption_1 = "Slab concrete deck — Block B"
+        photo_caption_2 = "Concrete pump unit"
 
-    st.session_state["original_transcript"] = transcript
-    st.session_state["corrected_transcript"] = transcript
-    st.session_state["normalized_transcript"] = normalize_transcript(transcript)
-    st.session_state["transcription_mode"] = "demo"
-    st.session_state["extraction_mode"] = "demo"
-    st.session_state["is_demo_loaded"] = True
-    st.session_state["last_api_error"] = None
-    st.session_state["clarification_round"] = 0
-    st.session_state["clarification_history"] = []
-    st.session_state["approval_status"] = "Needs Clarification"
-    st.session_state["approval_timestamp"] = ""
+    st.session_state["original_transcript"] = tr
+    st.session_state["corrected_transcript"] = tr
+    st.session_state["normalized_transcript"] = normalize_transcript_helper(tr)
+    st.session_state["transcript_confidence"] = "Preloaded Demo"
+    st.session_state["data_origin"] = "demo"
+    st.session_state["model_used_last"] = "Preloaded Demo"
+    st.session_state["dpr_data"] = fallback_extractor(tr)
+
+    p1 = generate_placeholder_photo("Photo 1 — Slab Deck & Formwork", photo_caption_1, (249, 115, 22))
+    p2 = generate_placeholder_photo("Photo 2 — Concrete Pump & Conditions", photo_caption_2, (22, 163, 74))
     st.session_state["photos"] = [
-        {
-            "id": "PH-01",
-            "filename": "demo_slab_deck.png",
-            "bytes": p1,
-            "ext": "png",
-            "caption": "Slab concrete pour — Block A demo placeholder",
-            "activity_ref": "Unassigned Photo Bucket",  # Never auto-assign! (FR-07)
-            "capture_date": today.isoformat(),
-            "is_demo": True,
-        },
-        {
-            "id": "PH-02",
-            "filename": "demo_pump_weather.png",
-            "bytes": p2,
-            "ext": "png",
-            "caption": "Pump setup & site weather demo placeholder",
-            "activity_ref": "Unassigned Photo Bucket",
-            "capture_date": today.isoformat(),
-            "is_demo": True,
-        },
+        {"id": "PH-01", "filename": "demo_slab_deck.png", "bytes": p1, "ext": "png", "caption": photo_caption_1, "activity_id": UNASSIGNED_ID, "capture_date": today.isoformat(), "is_demo": True},
+        {"id": "PH-02", "filename": "demo_concrete_pump.png", "bytes": p2, "ext": "png", "caption": photo_caption_2, "activity_id": UNASSIGNED_ID, "capture_date": today.isoformat(), "is_demo": True},
     ]
     st.session_state["validation_flags"] = validate_report(
         st.session_state["project_meta"],
         st.session_state["dpr_data"],
         st.session_state["photos"],
     )
-
-    # Seed one historical comparison snapshot for Dashboard demo ONLY if archive is empty
-    if not st.session_state["saved_reports"]:
-        yest = today - dt.timedelta(days=1)
-        st.session_state["saved_reports"].append(
-            {
-                "report_date": yest.isoformat(),
-                "report_no": make_report_no(yest, 1),
-                "project_name": st.session_state["project_meta"]["project_name"],
-                "activities": 2,
-                "manpower": 11,
-                "equipment": 1,
-                "delays": 0,
-                "issues": 1,
-                "status": "Approved",
-            }
-        )
+    log_event("demo", "loaded", f"Loaded preset '{preset}'.")
 
 
-def clear_all_data() -> None:
-    """Reset the active DPR cleanly back to blank Draft."""
+def save_report_to_history() -> None:
+    """F01: Save/update current DPR snapshot inside session & temp JSON history."""
+    meta = st.session_state["project_meta"]
+    d = st.session_state["dpr_data"]
+    rno = str(meta.get("report_no") or make_report_no(dt.date.today(), 1))
+    rev = int(st.session_state.get("revision_no", 1))
+    approved = is_currently_approved()
+    record = {
+        "key": f"{rno}-R{rev}",
+        "report_no": rno,
+        "revision_no": rev,
+        "report_date": str(meta.get("report_date", "")),
+        "project_name": meta.get("project_name", "").strip() or "Untitled",
+        "site_location": meta.get("site_location", "").strip(),
+        "prepared_by": meta.get("prepared_by", "").strip(),
+        "status": "Approved" if approved else st.session_state["approval_status"],
+        "approval_timestamp": st.session_state["approval_timestamp"] if approved else "",
+        "data_origin": st.session_state["data_origin"] or "manual",
+        "activities_count": len(d.get("activities", [])),
+        "manpower_total": sum(int(m.get("headcount") or 0) for m in d.get("manpower", [])),
+        "delays_count": len(d.get("delays", [])),
+        "issues_count": len(d.get("issues", [])),
+        "snapshot": {
+            "project_meta": {**meta, "report_date": str(meta.get("report_date", ""))},
+            "original_transcript": st.session_state["original_transcript"],
+            "corrected_transcript": st.session_state["corrected_transcript"],
+            "dpr_data": d,
+            "reviewer_comments": st.session_state["reviewer_comments"],
+            "approved_fingerprint": st.session_state["approved_fingerprint"] if approved else "",
+        },
+    }
+    hist = [r for r in st.session_state.get("report_history", []) if r.get("key") != record["key"]]
+    hist.insert(0, record)
+    st.session_state["report_history"] = hist[:50]
+    save_history_to_disk(st.session_state["report_history"])
+
+
+def reset_current_report() -> None:
     today = dt.date.today()
     st.session_state["project_meta"] = {
-        "project_name": "",
-        "site_location": "",
-        "report_date": today,
-        "report_no": make_report_no(today, 1),
-        "prepared_by": "",
-        "reviewed_by": "",
-        "weather": "",
+        "project_name": "", "site_location": "", "report_date": today,
+        "report_no": make_report_no(today, 1), "prepared_by": "", "reviewed_by": "", "weather": "",
     }
     st.session_state["audio_bytes"] = None
     st.session_state["audio_filename"] = ""
-    st.session_state["audio_source"] = ""
     st.session_state["original_transcript"] = ""
     st.session_state["corrected_transcript"] = ""
     st.session_state["normalized_transcript"] = ""
-    st.session_state["detected_language"] = "Not detected yet"
+    st.session_state["detected_language"] = "Not detected"
     st.session_state["transcript_confidence"] = None
-    st.session_state["transcription_mode"] = ""
-    st.session_state["extraction_mode"] = ""
+    st.session_state["data_origin"] = ""
+    st.session_state["model_used_last"] = ""
     st.session_state["last_api_error"] = None
-    st.session_state["photos"] = []
+    st.session_state["activity_seq"] = 1
     st.session_state["dpr_data"] = empty_dpr_data()
+    st.session_state["photos"] = []
     st.session_state["validation_flags"] = []
     st.session_state["clarification_round"] = 0
     st.session_state["clarification_history"] = []
     st.session_state["approval_status"] = "Draft"
     st.session_state["approval_timestamp"] = ""
+    st.session_state["approved_fingerprint"] = ""
+    st.session_state["revision_no"] = 1
     st.session_state["reviewer_comments"] = ""
-    st.session_state["is_demo_loaded"] = False
+    st.session_state["confirm_eng_ack"] = False
+    st.session_state["approval_reset_notice"] = ""
+    st.session_state["show_header_errors"] = False
 
 
-def save_current_snapshot() -> None:
-    """Save current report summary to session archive for Dashboard date comparison."""
-    meta = st.session_state["project_meta"]
-    d = st.session_state["dpr_data"]
-    rdate = str(meta.get("report_date", dt.date.today()))
-    total_mp = sum(int(m.get("headcount") or 0) for m in d.get("manpower", []))
-    snap = {
-        "report_date": rdate,
-        "report_no": meta.get("report_no", ""),
-        "project_name": meta.get("project_name", "") or "Untitled Project",
-        "activities": len(d.get("activities", [])),
-        "manpower": total_mp,
-        "equipment": len(d.get("equipment", [])),
-        "delays": len(d.get("delays", [])),
-        "issues": len(d.get("issues", [])),
-        "status": st.session_state["approval_status"],
-    }
-    archive = [r for r in st.session_state["saved_reports"] if r.get("report_no") != snap["report_no"]]
-    archive.append(snap)
-    st.session_state["saved_reports"] = sorted(archive, key=lambda x: x["report_date"])
-
-
-def find_unicode_arabic_font() -> Tuple[Optional[str], bool]:
-    """
-    Search local system paths for a Unicode font supporting Arabic/Urdu/Latin.
-    Returns (font_path, supports_arabic_script).
-    """
-    candidates_arabic = [
-        # Linux / Streamlit Cloud common paths
+# ==============================================================================
+# 10. PDF, JSON & CSV EXPORTERS (B01 DRAFT Watermark, PDF Checklist Compliant)
+# ==============================================================================
+def find_unicode_font() -> Optional[str]:
+    for p in [
         "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        # Windows common fonts
         "C:/Windows/Fonts/tahoma.ttf",
         "C:/Windows/Fonts/arial.ttf",
-        "C:/Windows/Fonts/Nirmala.ttf",
         "C:/Windows/Fonts/segoeui.ttf",
-        # macOS
         "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/Library/Fonts/Arial Unicode.ttf",
-    ]
-    for p in candidates_arabic:
+    ]:
         if os.path.isfile(p):
-            # Tahoma, Arial, Noto Arabic, DejaVuSans, FreeSans all include Arabic block glyphs
-            return p, True
-    return None, False
+            return p
+    return None
 
 
-def pdf_safe_text(text: Any, allow_unicode: bool) -> str:
-    """Ensure text won't crash FPDF2 if Unicode/Arabic font is unavailable."""
-    if text is None or str(text).strip() == "" or str(text).lower() in {"none", "nan", "null"}:
+def _pdf_txt(val: Any, use_unicode: bool) -> str:
+    if val is None or str(val).strip() == "" or str(val).strip().lower() in {"none", "nan", "null"}:
         return "Not Reported"
-    s = str(text).replace("\r", " ").strip()
-    # Replace superscript symbols if falling back to core latin-1 Helvetica
-    if not allow_unicode:
-        s = s.replace("m³", "m3").replace("m²", "m2").replace("—", "-").replace("–", "-").replace("“", '"').replace("”", '"').replace("→", "->")
-        # Keep ASCII/latin-1 safely; denote omitted RTL characters transparently
+    s = str(val).replace("\r", " ").strip()
+    if not use_unicode:
+        s = (
+            s.replace("m³", "m3").replace("m²", "m2").replace("—", "-")
+            .replace("–", "-").replace("“", '"').replace("”", '"').replace("→", "->").replace("•", "-")
+        )
         if is_rtl_text(s):
-            latin_part = re.sub(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+", "[original script in app]", s)
-            s = latin_part
+            s = re.sub(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+", "[original script preserved in app]", s)
         return s.encode("latin-1", errors="replace").decode("latin-1")
     return s
 
@@ -2516,1499 +2155,1231 @@ def generate_pdf(
     dpr_data: Dict[str, Any],
     photos: List[Dict[str, Any]],
     validation_flags: List[Dict[str, Any]],
+    is_final_approved: bool,
 ) -> Tuple[Optional[bytes], Optional[str], bool]:
     """
-    FR-15: Generate clean, legible DPR PDF with header banner, metadata table,
-    all 12 exact DPR sections, embedded photo thumbnails, validation flags, and
-    traceability footer. Uses fpdf2 + uharfbuzz for RTL Urdu/Sindhi/Pashto when
-    a Unicode Arabic-capable font is available; safely falls back to English + note otherwise.
-    Returns: (pdf_bytes, error_message, rtl_used)
+    Generate legible A4 PDF matching every checklist item:
+      - Branded header: SiteReport AI, Report ID, Revision, Approval Status
+      - DRAFT watermark on EVERY page when `is_final_approved` is False (B01 fix!)
+      - Normalized English display values (B06) + explicit handling of original-script quotes
+      - Linked photos matched via stable `activity_id` (B07)
+      - Approver name, reviewer comments & timestamp
+      - Page X/Y footer & non-certification disclaimer
     """
     try:
-        font_path, font_found = find_unicode_arabic_font()
+        font_path = find_unicode_font()
         use_unicode = False
         rtl_used = False
 
-        class DPRPDF(FPDF):
+        class SiteReportPDF(FPDF):
+            def header(self) -> None:
+                if not is_final_approved:
+                    self.set_save_if_needed() if hasattr(self, "set_save_if_needed") else None
+                    self.set_font(self._af, style="B", size=34)
+                    self.set_text_color(235, 220, 220)
+                    with self.rotation(35, x=105, y=155):
+                        self.set_xy(35, 145)
+                        self.cell(140, 16, "DRAFT - NOT APPROVED", align="C")
+                    self.set_text_color(18, 43, 61)
+
             def footer(self) -> None:
-                self.set_y(-14)
+                self.set_y(-13)
                 try:
-                    self.set_font(self._active_font_name, size=7.5)
+                    self.set_font(self._af, size=7.2)
                 except Exception:
-                    self.set_font("Helvetica", size=7.5)
-                self.set_text_color(95, 108, 123)
-                footer_txt = (
-                    f"AI Construction Site Reporting Assistant ({PRD_DOC_REF}) | "
-                    f"Page {self.page_no()}/{{nb}} | "
-                    "AI drafts; Engineer approves. No safety/structural/contractual certification."
+                    self.set_font("Helvetica", size=7.2)
+                self.set_text_color(100, 116, 139)
+                self.cell(
+                    0, 8,
+                    f"{BRAND_NAME} | {project_meta.get('report_no', '')} Rev {st.session_state.get('revision_no', 1)} | "
+                    f"Page {self.page_no()}/{{nb}} | AI drafts; engineer approves. No safety/structural certification.",
+                    align="C",
                 )
-                self.cell(0, 8, footer_txt, align="C")
 
-        pdf = DPRPDF(orientation="P", unit="mm", format="A4")
-        pdf.alias_nb_pages()
-        pdf.set_auto_page_break(auto=True, margin=18)
-        pdf.add_page()
-
-        if font_found and font_path:
+        pdf = SiteReportPDF(orientation="P", unit="mm", format="A4")
+        if font_path:
             try:
-                pdf.add_font("UniFont", style="", fname=font_path)
-                pdf.add_font("UniFont", style="B", fname=font_path)
-                pdf._active_font_name = "UniFont"  # type: ignore
+                pdf.add_font("Uni", style="", fname=font_path)
+                pdf.add_font("Uni", style="B", fname=font_path)
+                pdf._af = "Uni"  # type: ignore
                 use_unicode = True
                 if HARFBUZZ_AVAILABLE:
                     pdf.set_text_shaping(True)
                     rtl_used = True
             except Exception:
-                pdf._active_font_name = "Helvetica"  # type: ignore
+                pdf._af = "Helvetica"  # type: ignore
         else:
-            pdf._active_font_name = "Helvetica"  # type: ignore
+            pdf._af = "Helvetica"  # type: ignore
 
-        F = pdf._active_font_name  # type: ignore
+        F = pdf._af  # type: ignore
+        pdf.alias_nb_pages()
+        pdf.set_auto_page_break(auto=True, margin=18)
+        pdf.add_page()
 
         def t(v: Any) -> str:
-            return pdf_safe_text(v, use_unicode)
+            return _pdf_txt(v, use_unicode)
 
-        def section_bar(num_title: str, rgb: Tuple[int, int, int]) -> None:
-            if pdf.get_y() > 255:
+        def sec_head(title: str) -> None:
+            if pdf.get_y() > 256:
                 pdf.add_page()
             pdf.ln(3.5)
-            pdf.set_fill_color(*rgb)
+            pdf.set_fill_color(18, 43, 61)
             pdf.set_text_color(255, 255, 255)
-            pdf.set_font(F, style="B", size=10.5)
-            pdf.cell(0, 7.5, f"  {t(num_title)}", fill=True, new_x="LMARGIN", new_y="NEXT")
-            pdf.set_text_color(20, 33, 61)
-            pdf.ln(1.5)
+            pdf.set_font(F, style="B", size=9.8)
+            pdf.cell(0, 7, f"  {t(title)}", fill=True, new_x="LMARGIN", new_y="NEXT")
+            pdf.set_text_color(18, 43, 61)
+            pdf.ln(1.2)
 
-        def kv_row(k1: str, v1: Any, k2: str = "", v2: Any = "") -> None:
-            pdf.set_font(F, style="B", size=8.5)
-            pdf.set_fill_color(240, 245, 250)
-            if k2:
-                pdf.cell(35, 6.5, t(k1), border=1, fill=True)
-                pdf.set_font(F, size=8.5)
-                pdf.cell(60, 6.5, t(v1)[:42], border=1)
-                pdf.set_font(F, style="B", size=8.5)
-                pdf.cell(35, 6.5, t(k2), border=1, fill=True)
-                pdf.set_font(F, size=8.5)
-                pdf.cell(60, 6.5, t(v2)[:42], border=1, new_x="LMARGIN", new_y="NEXT")
-            else:
-                pdf.cell(40, 6.5, t(k1), border=1, fill=True)
-                pdf.set_font(F, size=8.5)
-                pdf.multi_cell(150, 6.5, t(v1), border=1, new_x="LMARGIN", new_y="NEXT")
+        def kv2(k1: str, v1: Any, k2: str, v2: Any) -> None:
+            pdf.set_font(F, style="B", size=8.2)
+            pdf.set_fill_color(241, 245, 249)
+            pdf.cell(34, 6.2, t(k1), border=1, fill=True)
+            pdf.set_font(F, size=8.2)
+            pdf.cell(61, 6.2, t(v1)[:40], border=1)
+            pdf.set_font(F, style="B", size=8.2)
+            pdf.cell(34, 6.2, t(k2), border=1, fill=True)
+            pdf.set_font(F, size=8.2)
+            pdf.cell(61, 6.2, t(v2)[:40], border=1, new_x="LMARGIN", new_y="NEXT")
 
-        def table_header(cols: List[Tuple[str, float]], fill_rgb: Tuple[int, int, int] = (232, 238, 245)) -> None:
-            pdf.set_font(F, style="B", size=8)
-            pdf.set_fill_color(*fill_rgb)
-            pdf.set_text_color(15, 32, 39)
-            for label, width in cols:
-                pdf.cell(width, 6.5, t(label), border=1, fill=True)
+        def draw_table(cols: List[Tuple[str, float]], rows: List[List[Any]]) -> None:
+            pdf.set_font(F, style="B", size=7.8)
+            pdf.set_fill_color(226, 232, 240)
+            for lbl, w in cols:
+                pdf.cell(w, 6, t(lbl), border=1, fill=True)
             pdf.ln()
+            pdf.set_font(F, size=7.6)
+            for row in rows:
+                y0, x0 = pdf.get_y(), pdf.get_x()
+                line_est = [max(1, math.ceil(len(t(val)) / max(8, int(w * 0.54)))) for val, (_, w) in zip(row, cols)]
+                rh = max(5.8, max(line_est) * 4.2 + 1.4)
+                if y0 + rh > 272:
+                    pdf.add_page()
+                    y0 = pdf.get_y()
+                cx = x0
+                for val, (_, w) in zip(row, cols):
+                    pdf.set_xy(cx, y0)
+                    pdf.rect(cx, y0, w, rh)
+                    pdf.set_xy(cx + 1, y0 + 0.7)
+                    pdf.multi_cell(w - 2, 4.0, t(val), border=0)
+                    cx += w
+                pdf.set_xy(x0, y0 + rh)
 
-        def table_row(values: List[Tuple[Any, float]]) -> None:
-            pdf.set_font(F, size=7.8)
-            pdf.set_text_color(26, 32, 44)
-            y_start = pdf.get_y()
-            x_start = pdf.get_x()
-            # Estimate row height safely
-            line_counts = []
-            for val, width in values:
-                txt = t(val)
-                approx_chars = max(8, int(width * 0.56))
-                lines = max(1, math.ceil(len(txt) / approx_chars))
-                line_counts.append(lines)
-            row_h = max(6.0, max(line_counts) * 4.5 + 1.5)
-            if y_start + row_h > 272:
-                pdf.add_page()
-                y_start = pdf.get_y()
-            cur_x = x_start
-            for val, width in values:
-                pdf.set_xy(cur_x, y_start)
-                pdf.rect(cur_x, y_start, width, row_h)
-                pdf.set_xy(cur_x + 1, y_start + 0.8)
-                pdf.multi_cell(width - 2, 4.2, t(val), border=0)
-                cur_x += width
-            pdf.set_xy(x_start, y_start + row_h)
-
-        # --- Top Branded Header Banner ---
-        pdf.set_fill_color(15, 32, 39)
-        pdf.rect(0, 0, 210, 29, style="F")
-        pdf.set_fill_color(255, 107, 53)
-        pdf.rect(0, 29, 210, 2.5, style="F")
+        # Top Branded Banner
+        pdf.set_fill_color(18, 43, 61)
+        pdf.rect(0, 0, 210, 27, style="F")
+        pdf.set_fill_color(249, 115, 22) if not is_final_approved else pdf.set_fill_color(22, 163, 74)
+        pdf.rect(0, 27, 210, 2.5, style="F")
         pdf.set_xy(10, 6)
         pdf.set_text_color(255, 255, 255)
-        pdf.set_font(F, style="B", size=15)
-        pdf.cell(0, 8, t("DAILY PROGRESS REPORT (DPR)"), new_x="LMARGIN", new_y="NEXT")
-        pdf.set_font(F, size=9)
-        pdf.set_text_color(220, 232, 244)
-        pdf.cell(0, 6, t(f"AI Construction Site Reporting Assistant | {PRD_DOC_REF} | MVP Prototype"), new_x="LMARGIN", new_y="NEXT")
-        pdf.set_y(35)
+        pdf.set_font(F, style="B", size=14.5)
+        banner_status = "APPROVED DPR" if is_final_approved else "DRAFT DPR (NOT APPROVED)"
+        pdf.cell(0, 7.5, t(f"{BRAND_NAME} — DAILY PROGRESS REPORT"), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font(F, size=8.6)
+        pdf.set_text_color(226, 232, 240)
+        pdf.cell(0, 5.5, t(f"Status: {banner_status}  |  Report ID: {project_meta.get('report_no', '')}  |  Revision: {st.session_state.get('revision_no', 1)}"), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_y(33)
 
         if not rtl_used:
-            pdf.set_fill_color(255, 248, 225)
-            pdf.set_text_color(140, 82, 0)
-            pdf.set_font(F, size=7.5)
-            pdf.multi_cell(
-                0,
-                4.5,
-                t("Note: RTL shaping font unavailable on this host. English DPR fields are shown in full; original Arabic-script quotes remain preserved verbatim inside the app view."),
-                border=1,
-                fill=True,
-                new_x="LMARGIN",
-                new_y="NEXT",
+            pdf.set_fill_color(254, 243, 199)
+            pdf.set_text_color(146, 64, 14)
+            pdf.set_font(F, size=7.4)
+            pdf.multi_cell(0, 4.3, t("Note: Host lacks RTL HarfBuzz font shaping. English fields are complete; original-script quotes are preserved verbatim in the app view."), border=1, fill=True, new_x="LMARGIN", new_y="NEXT")
+
+        origin_lbl = {"live_ai": f"Live AI ({st.session_state.get('model_used_last', 'Groq')})", "fallback": "Rule-Based Fallback", "demo": "Preloaded Demo Data"}.get(st.session_state.get("data_origin", ""), "Manual Entry")
+
+        # 1. Header
+        sec_head("1. REPORT & PROJECT HEADER")
+        kv2("Project Name", project_meta.get("project_name"), "Report No", f"{project_meta.get('report_no')} (Rev {st.session_state.get('revision_no', 1)})")
+        kv2("Site / Location", project_meta.get("site_location"), "Report Date", str(project_meta.get("report_date", "")))
+        kv2("Prepared By", project_meta.get("prepared_by"), "Reviewed By", project_meta.get("reviewed_by"))
+        kv2("Approval Status", "Approved" if is_final_approved else "Draft (Not Approved)", "Data Source", origin_lbl)
+
+        # 2. Weather
+        sec_head("2. WEATHER / SITE CONDITIONS")
+        pdf.set_font(F, size=8.4)
+        pdf.multi_cell(0, 5.2, t(project_meta.get("weather") or "Not Reported"), new_x="LMARGIN", new_y="NEXT")
+
+        # 3. Work Progress
+        sec_head("3. WORK PROGRESS")
+        acts = dpr_data.get("activities", [])
+        if acts:
+            draw_table(
+                [("ID", 16), ("Activity", 42), ("Location", 28), ("Qty", 15), ("Unit", 13), ("Status", 24), ("Remarks / Source", 52)],
+                [[a.get("id"), a.get("activity") or "Needs Conf.", a.get("location") or "Needs Conf.", f"{a['quantity']:g}" if a.get("quantity") is not None else "Needs Conf.", a.get("unit") or "-", a.get("status") or "Needs Conf.", f"[{a.get('provenance', 'Unconfirmed')}] {a.get('remarks') or ''} {a.get('evidence_quote') or ''}".strip()] for a in acts],
             )
-            pdf.ln(1.5)
-
-        # Section 1: Header
-        section_bar("1. PROJECT & REPORT HEADER", (15, 32, 39))
-        kv_row("Project Name", project_meta.get("project_name"), "Report No", project_meta.get("report_no"))
-        kv_row("Site / Location", project_meta.get("site_location"), "Report Date", str(project_meta.get("report_date", "")))
-        kv_row("Prepared By", project_meta.get("prepared_by"), "Reviewed By", project_meta.get("reviewed_by"))
-        kv_row("Approval Status", st.session_state["approval_status"], "Language Input", st.session_state["detected_language"])
-
-        # Section 2: Weather / Site Conditions
-        section_bar("2. WEATHER / SITE CONDITIONS", (2, 136, 209))
-        weather = project_meta.get("weather") or "Not Reported (only included when explicitly provided)"
-        pdf.set_font(F, size=8.8)
-        pdf.multi_cell(0, 5.5, t(weather), new_x="LMARGIN", new_y="NEXT")
-
-        # Section 3: Manpower
-        section_bar("3. MANPOWER", (0, 78, 137))
-        mp_list = dpr_data.get("manpower", [])
-        if mp_list:
-            cols = [("Trade / Category", 55), ("Headcount", 25), ("Shift", 25), ("Provenance", 35), ("Evidence Quote", 50)]
-            table_header(cols)
-            for m in mp_list:
-                table_row([
-                    (m.get("trade") or "Needs Confirmation", 55),
-                    (m.get("headcount") if m.get("headcount") is not None else "Needs Conf.", 25),
-                    (m.get("shift") or "Not Reported", 25),
-                    (m.get("provenance") or "Unconfirmed", 35),
-                    (m.get("evidence_quote") or "-", 50),
-                ])
         else:
-            pdf.set_font(F, size=8.5)
-            pdf.cell(0, 6, t("Not Reported"), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(F, size=8.4)
+            pdf.cell(0, 5.5, t("Not Reported"), new_x="LMARGIN", new_y="NEXT")
 
-        # Section 4: Equipment
-        section_bar("4. EQUIPMENT", (123, 44, 191))
-        eq_list = dpr_data.get("equipment", [])
-        if eq_list:
-            cols = [("Equipment Type", 50), ("Count", 20), ("Hours / Status", 40), ("Provenance", 35), ("Evidence Quote", 45)]
-            table_header(cols)
-            for e in eq_list:
-                hs = " / ".join([x for x in [e.get("hours"), e.get("status")] if x]) or "Not Reported"
-                table_row([
-                    (e.get("type") or "Needs Confirmation", 50),
-                    (e.get("count") if e.get("count") is not None else "-", 20),
-                    (hs, 40),
-                    (e.get("provenance") or "Unconfirmed", 35),
-                    (e.get("evidence_quote") or "-", 45),
-                ])
+        # 4. Manpower
+        sec_head("4. MANPOWER")
+        mps = dpr_data.get("manpower", [])
+        if mps:
+            draw_table(
+                [("Trade / Category", 55), ("Headcount", 22), ("Shift", 23), ("Source", 34), ("Evidence Quote", 56)],
+                [[m.get("trade"), m.get("headcount") if m.get("headcount") is not None else "Needs Conf.", m.get("shift") or "Not Reported", m.get("provenance"), m.get("evidence_quote") or "-"] for m in mps],
+            )
         else:
-            pdf.set_font(F, size=8.5)
-            pdf.cell(0, 6, t("Not Reported"), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(F, size=8.4)
+            pdf.cell(0, 5.5, t("Not Reported"), new_x="LMARGIN", new_y="NEXT")
 
-        # Section 5: Work Progress
-        section_bar("5. WORK PROGRESS", (255, 107, 53))
-        act_list = dpr_data.get("activities", [])
-        if act_list:
-            cols = [("Activity Description", 46), ("Location", 30), ("Qty", 18), ("Unit", 16), ("Status", 25), ("Remarks / Source", 55)]
-            table_header(cols)
-            for a in act_list:
-                qty_s = f"{a.get('quantity')}" if a.get("quantity") is not None else "Needs Conf."
-                rem_src = f"[{a.get('provenance', 'Unconfirmed')}] {a.get('remarks') or ''} {a.get('evidence_quote') or ''}".strip()
-                table_row([
-                    (a.get("activity") or "Needs Confirmation", 46),
-                    (a.get("location") or "Needs Conf.", 30),
-                    (qty_s, 18),
-                    (a.get("unit") or "-", 16),
-                    (a.get("status") or "Needs Conf.", 25),
-                    (rem_src, 55),
-                ])
+        # 5. Equipment
+        sec_head("5. EQUIPMENT")
+        eqs = dpr_data.get("equipment", [])
+        if eqs:
+            draw_table(
+                [("Type", 50), ("Count", 18), ("Hours / Status", 42), ("Source", 34), ("Evidence Quote", 46)],
+                [[e.get("type"), e.get("count") if e.get("count") is not None else "-", " / ".join(x for x in [e.get("hours"), e.get("status")] if x) or "Not Reported", e.get("provenance"), e.get("evidence_quote") or "-"] for e in eqs],
+            )
         else:
-            pdf.set_font(F, size=8.5)
-            pdf.cell(0, 6, t("Not Reported"), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(F, size=8.4)
+            pdf.cell(0, 5.5, t("Not Reported"), new_x="LMARGIN", new_y="NEXT")
 
-        # Section 6: Materials
-        section_bar("6. MATERIALS", (0, 137, 123))
-        mat_list = dpr_data.get("materials", [])
-        if mat_list:
-            cols = [("Material Type", 65), ("Quantity", 25), ("Unit", 25), ("Provenance", 35), ("Source Quote", 40)]
-            table_header(cols)
-            for mt in mat_list:
-                table_row([
-                    (mt.get("material") or "Needs Confirmation", 65),
-                    (mt.get("quantity") if mt.get("quantity") is not None else "Needs Conf.", 25),
-                    (mt.get("unit") or "-", 25),
-                    (mt.get("provenance") or "Unconfirmed", 35),
-                    (mt.get("evidence_quote") or "-", 40),
-                ])
+        # 6. Materials
+        sec_head("6. MATERIALS")
+        mats = dpr_data.get("materials", [])
+        if mats:
+            draw_table(
+                [("Material", 65), ("Quantity", 24), ("Unit", 22), ("Source", 34), ("Evidence Quote", 45)],
+                [[mt.get("material"), f"{mt['quantity']:g}" if mt.get("quantity") is not None else "Needs Conf.", mt.get("unit") or "-", mt.get("provenance"), mt.get("evidence_quote") or "-"] for mt in mats],
+            )
         else:
-            pdf.set_font(F, size=8.5)
-            pdf.cell(0, 6, t("Not Reported (only listed when explicitly stated)"), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(F, size=8.4)
+            pdf.cell(0, 5.5, t("Not Reported (listed only when explicitly stated)"), new_x="LMARGIN", new_y="NEXT")
 
-        # Section 7: Delays / Blockers
-        section_bar("7. DELAYS / BLOCKERS", (211, 47, 47))
-        dl_list = dpr_data.get("delays", [])
-        if dl_list:
-            cols = [("Affected Activity", 38), ("Duration", 24), ("Stated Cause", 38), ("Action / Follow-up", 45), ("Evidence Quote", 45)]
-            table_header(cols)
-            for dl in dl_list:
-                af = " | ".join([x for x in [dl.get("action"), dl.get("follow_up")] if x]) or "Not Reported"
-                table_row([
-                    (dl.get("activity") or "Needs Conf.", 38),
-                    (dl.get("duration") or "Needs Conf.", 24),
-                    (dl.get("cause") or "Needs Conf.", 38),
-                    (af, 45),
-                    (dl.get("evidence_quote") or "-", 45),
-                ])
+        # 7. Delays / Blockers
+        sec_head("7. DELAYS / BLOCKERS")
+        dls = dpr_data.get("delays", [])
+        if dls:
+            draw_table(
+                [("Affected Activity", 36), ("Duration (EN)", 24), ("Stated Cause", 34), ("Action / Follow-up", 42), ("Original Quote", 54)],
+                [[dl.get("activity") or "Needs Conf.", dl.get("duration") or "Needs Conf.", dl.get("cause") or "Needs Conf.", " | ".join(x for x in [dl.get("action"), dl.get("follow_up")] if x) or "Not Reported", dl.get("evidence_quote") or "-"] for dl in dls],
+            )
         else:
-            pdf.set_font(F, size=8.5)
-            pdf.cell(0, 6, t("No delays reported."), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(F, size=8.4)
+            pdf.cell(0, 5.5, t("No delays reported."), new_x="LMARGIN", new_y="NEXT")
 
-        # Section 8: Quality / Safety / Other Issues (NO certification)
-        section_bar("8. QUALITY / SAFETY / OTHER ISSUES (NO CERTIFICATION)", (0, 168, 70))
-        iss_list = dpr_data.get("issues", [])
-        if iss_list:
-            cols = [("Observation", 62), ("Location", 28), ("Action Taken", 42), ("Responsible", 28), ("Source", 30)]
-            table_header(cols)
-            for is_ in iss_list:
-                table_row([
-                    (is_.get("observation") or "Needs Confirmation", 62),
-                    (is_.get("location") or "Not Reported", 28),
-                    (is_.get("action") or "Not Reported", 42),
-                    (is_.get("responsible") or "Not Reported", 28),
-                    (is_.get("provenance") or "Unconfirmed", 30),
-                ])
+        # 8. Quality / Safety / Other Issues
+        sec_head("8. QUALITY / SAFETY / OTHER ISSUES (NO CERTIFICATION)")
+        iss = dpr_data.get("issues", [])
+        if iss:
+            draw_table(
+                [("Observation", 62), ("Location", 30), ("Action Taken", 42), ("Responsible", 28), ("Source", 28)],
+                [[i.get("observation"), i.get("location") or "Not Reported", i.get("action") or "Not Reported", i.get("responsible") or "Not Reported", i.get("provenance")] for i in iss],
+            )
         else:
-            pdf.set_font(F, size=8.5)
-            pdf.cell(0, 6, t("No quality/safety observations reported. (Prototype does NOT certify compliance.)"), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(F, size=8.4)
+            pdf.cell(0, 5.5, t("No observations reported. Prototype does NOT certify safety or quality."), new_x="LMARGIN", new_y="NEXT")
 
-        # Section 9: Photographic Record (with embedded thumbnails)
-        section_bar("9. PHOTOGRAPHIC RECORD", (233, 30, 99))
+        # 9. Photographic Record (linked via stable activity_id)
+        sec_head("9. PHOTOGRAPHIC RECORD")
         if photos:
             for p in photos:
                 if pdf.get_y() > 218:
                     pdf.add_page()
-                y_before = pdf.get_y()
+                y0 = pdf.get_y()
                 try:
                     im = Image.open(io.BytesIO(p["bytes"])).convert("RGB")
                     im.thumbnail((520, 340))
-                    img_buf = io.BytesIO()
-                    im.save(img_buf, format="JPEG", quality=82)
-                    img_buf.seek(0)
-                    pdf.image(img_buf, x=12, y=y_before + 1, w=58)
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=82)
+                    buf.seek(0)
+                    pdf.image(buf, x=12, y=y0 + 1, w=56)
                 except Exception:
-                    pdf.set_xy(12, y_before + 1)
-                    pdf.cell(58, 30, t("[Image preview error]"), border=1, align="C")
-
-                pdf.set_xy(74, y_before + 2)
-                pdf.set_font(F, style="B", size=8.5)
-                pdf.multi_cell(124, 5, t(f"{p.get('id', 'PH')} — {p.get('filename', 'photo')}"), new_x="LMARGIN", new_y="NEXT")
-                pdf.set_x(74)
-                pdf.set_font(F, size=8.2)
-                pdf.multi_cell(
-                    124,
-                    4.8,
-                    t(
-                        f"Assigned Activity: {p.get('activity_ref') or 'Unassigned Photo Bucket'}\n"
-                        f"Caption: {p.get('caption') or 'No caption'}\n"
-                        f"Capture Date: {p.get('capture_date') or 'Not Reported'}"
-                    ),
-                    new_x="LMARGIN",
-                    new_y="NEXT",
-                )
-                pdf.set_y(max(y_before + 42, pdf.get_y() + 4))
+                    pdf.set_xy(12, y0 + 1)
+                    pdf.cell(56, 30, t("[Image Error]"), border=1, align="C")
+                linked_act = get_activity_by_id(p.get("activity_id", UNASSIGNED_ID))
+                act_lbl = format_activity_label(linked_act) if linked_act else "Unassigned Photo Bucket"
+                pdf.set_xy(72, y0 + 2)
+                pdf.set_font(F, style="B", size=8.4)
+                pdf.multi_cell(126, 4.8, t(f"{p.get('id')} — {p.get('filename')}"), new_x="LMARGIN", new_y="NEXT")
+                pdf.set_x(72)
+                pdf.set_font(F, size=8.0)
+                pdf.multi_cell(126, 4.5, t(f"Linked Activity: {act_lbl}\nCaption: {p.get('caption') or '—'}\nCapture Date: {p.get('capture_date') or 'Not Reported'}"), new_x="LMARGIN", new_y="NEXT")
+                pdf.set_y(max(y0 + 40, pdf.get_y() + 4))
                 pdf.set_draw_color(220, 226, 232)
                 pdf.line(10, pdf.get_y() - 1.5, 200, pdf.get_y() - 1.5)
         else:
-            pdf.set_font(F, size=8.5)
-            pdf.cell(0, 6, t("No photographs attached."), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(F, size=8.4)
+            pdf.cell(0, 5.5, t("No photographs attached."), new_x="LMARGIN", new_y="NEXT")
 
-        # Section 10: Next-Day Plan
-        section_bar("10. NEXT-DAY PLAN", (63, 81, 181))
+        # 10. Next-Day Plan
+        sec_head("10. NEXT-DAY PLAN")
         ns_list = dpr_data.get("next_steps", [])
         if ns_list:
-            cols = [("Planned Activity", 95), ("Dependencies", 55), ("Provenance", 40)]
-            table_header(cols)
-            for ns in ns_list:
-                table_row([
-                    (ns.get("planned_activity") or "Needs Confirmation", 95),
-                    (ns.get("dependency") or "Not Reported", 55),
-                    (ns.get("provenance") or "Unconfirmed", 40),
-                ])
+            draw_table(
+                [("Planned Activity", 98), ("Dependencies", 54), ("Source", 38)],
+                [[n.get("planned_activity"), n.get("dependency") or "Not Reported", n.get("provenance")] for n in ns_list],
+            )
         else:
-            pdf.set_font(F, size=8.5)
-            pdf.cell(0, 6, t("Not Reported"), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(F, size=8.4)
+            pdf.cell(0, 5.5, t("Not Reported"), new_x="LMARGIN", new_y="NEXT")
 
-        # Section 11: Review / Sign-off
-        section_bar("11. REVIEW / SIGN-OFF", (46, 125, 50))
-        kv_row("Prepared By", project_meta.get("prepared_by"), "Reviewed By", project_meta.get("reviewed_by"))
-        kv_row("Approval Status", st.session_state["approval_status"], "Timestamp", st.session_state["approval_timestamp"] or "Pending Approval")
+        # 11. Sign-off
+        sec_head("11. REVIEW & SIGN-OFF")
+        kv2("Prepared By", project_meta.get("prepared_by"), "Reviewed By", project_meta.get("reviewed_by"))
+        kv2("Status", "Approved" if is_final_approved else "Draft (Not Approved)", "Approval Time", st.session_state.get("approval_timestamp") if is_final_approved else "Pending Re-approval")
         if st.session_state.get("reviewer_comments"):
-            kv_row("Reviewer Notes", st.session_state["reviewer_comments"])
+            pdf.set_font(F, style="B", size=8.0)
+            pdf.multi_cell(0, 5, t(f"Reviewer Notes: {st.session_state['reviewer_comments']}"), border=1, new_x="LMARGIN", new_y="NEXT")
 
-        # Section 12: Appendix — Original Transcript & Validation Flags
-        section_bar("12. APPENDIX: ORIGINAL TRANSCRIPT & VALIDATION FLAGS", (96, 125, 139))
-        pdf.set_font(F, style="B", size=8.5)
-        pdf.cell(0, 5.5, t("Original Source Transcript (Verbatim):"), new_x="LMARGIN", new_y="NEXT")
-        pdf.set_font(F, size=8)
-        pdf.multi_cell(0, 4.8, t(st.session_state.get("original_transcript") or "No transcript recorded."), border=1, new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(2)
-        if st.session_state.get("corrected_transcript") and st.session_state.get("corrected_transcript") != st.session_state.get("original_transcript"):
-            pdf.set_font(F, style="B", size=8.5)
-            pdf.cell(0, 5.5, t("Engineer-Corrected Transcript:"), new_x="LMARGIN", new_y="NEXT")
-            pdf.set_font(F, size=8)
-            pdf.multi_cell(0, 4.8, t(st.session_state.get("corrected_transcript")), border=1, new_x="LMARGIN", new_y="NEXT")
-            pdf.ln(2)
-
-        pdf.set_font(F, style="B", size=8.5)
-        pdf.cell(0, 5.5, t(f"Validation Flags ({len(validation_flags)}):"), new_x="LMARGIN", new_y="NEXT")
+        # 12. Appendix
+        sec_head("12. APPENDIX: ORIGINAL TRANSCRIPT & VALIDATION FLAGS")
+        pdf.set_font(F, style="B", size=8.0)
+        pdf.cell(0, 5, t("Original Verbatim Transcript:"), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font(F, size=7.8)
+        pdf.multi_cell(0, 4.5, t(st.session_state.get("original_transcript") or "No transcript recorded."), border=1, new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1.5)
         if validation_flags:
-            cols = [("ID", 18), ("Type", 24), ("Field", 42), ("Detail / Action Needed", 106)]
-            table_header(cols)
-            for fl in validation_flags:
-                table_row([
-                    (fl["id"], 18),
-                    (fl["type"], 24),
-                    (fl["field"], 42),
-                    (fl["message"], 106),
-                ])
+            draw_table(
+                [("ID", 18), ("Type", 24), ("Field", 44), ("Detail", 104)],
+                [[fl["id"], fl["type"], fl["field"], fl["message"]] for fl in validation_flags],
+            )
         else:
-            pdf.set_font(F, size=8)
-            pdf.cell(0, 5.5, t("No open validation flags."), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(F, size=8.0)
+            pdf.cell(0, 5, t("No open validation flags."), new_x="LMARGIN", new_y="NEXT")
 
-        out = pdf.output()
-        if isinstance(out, bytearray):
-            out = bytes(out)
-        elif isinstance(out, str):
-            out = out.encode("latin-1")
-        return out, None, rtl_used
+        raw_out = pdf.output()
+        pdf_bytes = bytes(raw_out) if isinstance(raw_out, bytearray) else (raw_out.encode("latin-1") if isinstance(raw_out, str) else raw_out)
+        log_event("pdf", "success", f"PDF generated ({len(pdf_bytes)//1024} KB, approved={is_final_approved}).")
+        return pdf_bytes, None, rtl_used
     except Exception as exc:
-        return None, f"PDF export failed: {exc}", False
+        log_event("pdf", "failed", str(exc)[:180])
+        return None, "PDF could not be generated. Try downloading again.", False
 
 
 def build_dpr_json() -> str:
-    """Build complete machine-readable DPR JSON export with traceability."""
     meta = st.session_state["project_meta"]
+    approved = is_currently_approved()
     payload = {
-        "document_ref": PRD_DOC_REF,
+        "app": BRAND_NAME,
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
-        "approval_status": st.session_state["approval_status"],
-        "approval_timestamp": st.session_state["approval_timestamp"],
-        "disclaimer": "Prototype MVP. AI prepares draft; responsible engineer remains accountable. No structural/safety/contractual certification.",
+        "revision_no": st.session_state.get("revision_no", 1),
+        "approval_status": "Approved" if approved else st.session_state["approval_status"],
+        "approval_timestamp": st.session_state["approval_timestamp"] if approved else "",
+        "data_origin": st.session_state["data_origin"],
+        "disclaimer": "AI organizes facts; engineer remains accountable. No structural/safety/contractual certification.",
         "header": {**meta, "report_date": str(meta.get("report_date", ""))},
-        "language": {
-            "selected": st.session_state["selected_language"],
-            "detected": st.session_state["detected_language"],
-            "confidence": st.session_state["transcript_confidence"],
-        },
         "transcript": {
             "original": st.session_state["original_transcript"],
             "corrected": st.session_state["corrected_transcript"],
-            "normalized": st.session_state["normalized_transcript"],
+            "detected_language": st.session_state["detected_language"],
+            "confidence": st.session_state["transcript_confidence"],
         },
-        "dpr_sections": st.session_state["dpr_data"],
+        "dpr_data": st.session_state["dpr_data"],
         "photos": [
-            {
-                "id": p["id"],
-                "filename": p["filename"],
-                "activity_ref": p["activity_ref"],
-                "caption": p["caption"],
-                "capture_date": p["capture_date"],
-                "is_demo": p.get("is_demo", False),
-            }
+            {"id": p["id"], "filename": p["filename"], "activity_id": p.get("activity_id", UNASSIGNED_ID), "caption": p.get("caption", ""), "capture_date": p.get("capture_date", "")}
             for p in st.session_state["photos"]
         ],
         "validation_flags": st.session_state["validation_flags"],
-        "clarification_history": st.session_state["clarification_history"],
         "reviewer_comments": st.session_state["reviewer_comments"],
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def build_dpr_csv() -> str:
-    """Build flattened CSV export covering all extracted DPR items & provenance."""
     buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["Section", "Item / Trade / Equipment", "Location", "Quantity / Count", "Unit / Shift / Duration", "Status / Cause", "Remarks / Action", "Provenance", "Evidence Quote"])
+    w = csv.writer(buf)
+    w.writerow(["Section", "ID", "Item / Trade / Equipment", "Location", "Quantity / Count", "Unit / Shift / Duration", "Status / Cause", "Remarks / Action", "Provenance", "Evidence Quote"])
     d = st.session_state["dpr_data"]
-
     for a in d.get("activities", []):
-        writer.writerow(["Work Progress", a.get("activity") or "Needs Confirmation", a.get("location") or "", a.get("quantity") if a.get("quantity") is not None else "", a.get("unit") or "", a.get("status") or "", a.get("remarks") or "", a.get("provenance") or "", a.get("evidence_quote") or ""])
+        w.writerow(["Work Progress", a.get("id", ""), a.get("activity") or "Needs Confirmation", a.get("location") or "", a.get("quantity") if a.get("quantity") is not None else "", a.get("unit") or "", a.get("status") or "", a.get("remarks") or "", a.get("provenance") or "", a.get("evidence_quote") or ""])
     for m in d.get("manpower", []):
-        writer.writerow(["Manpower", m.get("trade") or "", "", m.get("headcount") if m.get("headcount") is not None else "", m.get("shift") or "", "", "", m.get("provenance") or "", m.get("evidence_quote") or ""])
+        w.writerow(["Manpower", "", m.get("trade") or "", "", m.get("headcount") if m.get("headcount") is not None else "", m.get("shift") or "", "", "", m.get("provenance") or "", m.get("evidence_quote") or ""])
     for e in d.get("equipment", []):
-        writer.writerow(["Equipment", e.get("type") or "", "", e.get("count") if e.get("count") is not None else "", e.get("hours") or "", e.get("status") or "", "", e.get("provenance") or "", e.get("evidence_quote") or ""])
+        w.writerow(["Equipment", "", e.get("type") or "", "", e.get("count") if e.get("count") is not None else "", e.get("hours") or "", e.get("status") or "", "", e.get("provenance") or "", e.get("evidence_quote") or ""])
     for mt in d.get("materials", []):
-        writer.writerow(["Materials", mt.get("material") or "", "", mt.get("quantity") if mt.get("quantity") is not None else "", mt.get("unit") or "", "", "", mt.get("provenance") or "", mt.get("evidence_quote") or ""])
+        w.writerow(["Materials", "", mt.get("material") or "", "", mt.get("quantity") if mt.get("quantity") is not None else "", mt.get("unit") or "", "", "", mt.get("provenance") or "", mt.get("evidence_quote") or ""])
     for dl in d.get("delays", []):
-        writer.writerow(["Delays", dl.get("activity") or "Needs Confirmation", "", "", dl.get("duration") or "", dl.get("cause") or "", f"{dl.get('action') or ''} {dl.get('follow_up') or ''}".strip(), dl.get("provenance") or "", dl.get("evidence_quote") or ""])
-    for is_ in d.get("issues", []):
-        writer.writerow(["Issues / Safety", is_.get("observation") or "", is_.get("location") or "", "", is_.get("duration") or "", is_.get("responsible") or "", is_.get("action") or "", is_.get("provenance") or "", is_.get("evidence_quote") or ""])
-    for ns in d.get("next_steps", []):
-        writer.writerow(["Next-Day Plan", ns.get("planned_activity") or "", "", "", "", "", ns.get("dependency") or "", ns.get("provenance") or "", ns.get("evidence_quote") or ""])
+        w.writerow(["Delays", "", dl.get("activity") or "Needs Confirmation", "", "", dl.get("duration") or "", dl.get("cause") or "", f"{dl.get('action') or ''} {dl.get('follow_up') or ''}".strip(), dl.get("provenance") or "", dl.get("evidence_quote") or ""])
+    for i in d.get("issues", []):
+        w.writerow(["Issues", "", i.get("observation") or "", i.get("location") or "", "", i.get("duration") or "", i.get("responsible") or "", i.get("action") or "", i.get("provenance") or "", i.get("evidence_quote") or ""])
+    for n in d.get("next_steps", []):
+        w.writerow(["Next-Day Plan", "", n.get("planned_activity") or "", "", "", "", "", n.get("dependency") or "", n.get("provenance") or "", n.get("evidence_quote") or ""])
     return buf.getvalue()
 
 
-def get_activity_dropdown_options() -> List[str]:
-    """Return list of current activities for manual photo association dropdown (FR-07)."""
-    opts = ["Unassigned Photo Bucket"]
-    for idx, a in enumerate(st.session_state["dpr_data"].get("activities", []), 1):
-        label = a.get("activity") or f"Activity #{idx}"
-        loc = f" ({a.get('location')})" if a.get("location") else ""
-        qty = f" — {a.get('quantity')} {a.get('unit') or ''}".strip() if a.get("quantity") is not None else ""
-        full = f"{idx}. {label}{loc}{qty}"
-        if full not in opts:
-            opts.append(full)
-    return opts
-
-
 # ==============================================================================
-# 5. SIDEBAR NAVIGATION + API SETTINGS + ONE-CLICK DEMO CONTROLS
+# 11. SIDEBAR (B03 HIGH CONTRAST + B04 SINGLE SHARED STATE)
 # ==============================================================================
 def render_sidebar() -> None:
+    cur = st.session_state["current_screen"]
     with st.sidebar:
         st.markdown(
-            """
-            <div style="text-align:center; padding:0.4rem 0 0.6rem 0;">
-                <div style="font-size:2.3rem;">🏗️</div>
-                <div style="font-family:'Poppins',sans-serif; font-weight:800; font-size:1.08rem; color:#FFFFFF;">SiteReport AI</div>
-                <div style="font-size:0.74rem; color:#B0C4DE;">PakAngels Cohort 12 MVP</div>
+            f"""
+            <div style="padding:0.2rem 0 0.7rem 0; border-bottom:1px solid rgba(255,255,255,0.2); margin-bottom:0.65rem;">
+                <div style="font-size:1.25rem; font-weight:800; color:#FFFFFF;">🏗️ {BRAND_NAME}</div>
+                <div style="font-size:0.78rem; color:#CBD5E1; margin-top:0.15rem;">Daily Progress Report Assistant</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-        # Navigation Menu using streamlit-option-menu
-        default_idx = NAV_ITEMS.index(st.session_state["nav_page"]) if st.session_state["nav_page"] in NAV_ITEMS else 0
-        if OPTION_MENU_AVAILABLE:
-            selected = option_menu(
-                menu_title=None,
-                options=NAV_ITEMS,
-                icons=NAV_ICONS,
-                default_index=default_idx,
-                key="sidebar_opt_menu",
-                styles={
-                    "container": {"padding": "0!important", "background-color": "transparent"},
-                    "icon": {"color": "#FFB300", "font-size": "16px"},
-                    "nav-link": {
-                        "font-size": "13.5px",
-                        "font-weight": "600",
-                        "color": "#E2E8F0",
-                        "text-align": "left",
-                        "margin": "3px 0px",
-                        "border-radius": "10px",
-                    },
-                    "nav-link-selected": {"background-color": "#FF6B35", "color": "#FFFFFF"},
-                },
-            )
-            if selected != st.session_state["nav_page"]:
-                st.session_state["nav_page"] = selected
-                st.rerun()
-        else:
-            choice = st.radio("Navigate", NAV_ITEMS, index=default_idx, key="sidebar_radio_nav")
-            if choice != st.session_state["nav_page"]:
-                st.session_state["nav_page"] = choice
-                st.rerun()
-
-        st.markdown("---")
-        st.markdown("### 🆓 Groq Free-Tier API")
-        key_val = st.text_input(
-            "Groq API Key (Free Account)",
-            type="password",
-            value=st.session_state["groq_api_key_input"],
-            placeholder="gsk_... (or blank for offline Demo)",
-            help="Free key from console.groq.com (no credit card needed). On Streamlit Cloud, add GROQ_API_KEY in App Settings → Secrets.",
-            key="sidebar_api_key",
-        )
-        st.session_state["groq_api_key_input"] = key_val
-        active_key = get_groq_api_key()
-        if active_key:
-            st.success("✅ Groq Free API Key Active")
-            if st.button("🔄 Detect Free Models for My Key", width="stretch", key="sb_detect_models"):
-                stt_m, llm_m, err_m = fetch_available_groq_models(active_key)
-                if err_m:
-                    st.warning(err_m)
-                else:
-                    st.session_state["available_whisper_models"] = stt_m
-                    st.session_state["available_llm_models"] = llm_m
-                    st.session_state["whisper_model"] = stt_m[0]
-                    st.session_state["llm_model"] = llm_m[0]
-                    st.toast(f"Detected {len(llm_m)} text + {len(stt_m)} Whisper models!", icon="✅")
+        st.markdown('<div style="font-size:0.72rem; font-weight:700; color:#94A3B8; letter-spacing:0.06em; margin-bottom:0.25rem;">REPORT WORKFLOW</div>', unsafe_allow_html=True)
+        for idx, step in enumerate(WORKFLOW_STEPS, 1):
+            is_act = (cur == step)
+            if st.button(f"{idx}. {step}", type="primary" if is_act else "secondary", width="stretch", key=f"sb_wf_{step}"):
+                if not is_act:
+                    navigate_to(step)
                     st.rerun()
-        else:
-            st.info("ℹ️ 100% Free Offline / Demo Mode (No Key)")
-
-        w_opts = st.session_state.get("available_whisper_models") or list(FREE_WHISPER_MODELS)
-        w_idx = w_opts.index(st.session_state["whisper_model"]) if st.session_state["whisper_model"] in w_opts else 0
-        st.session_state["whisper_model"] = st.selectbox(
-            "Whisper STT Model (Free Tier)",
-            w_opts,
-            index=w_idx,
-            help="whisper-large-v3-turbo is fastest & lightest on Groq's free quota; whisper-large-v3 offers higher accuracy.",
-        )
-
-        l_opts = st.session_state.get("available_llm_models") or list(FREE_LLM_MODELS)
-        l_idx = l_opts.index(st.session_state["llm_model"]) if st.session_state["llm_model"] in l_opts else 0
-        st.session_state["llm_model"] = st.selectbox(
-            "Extraction LLM (Free Open-Weight)",
-            l_opts,
-            index=l_idx,
-            help="Only free-tier open-weight models by default. Auto-rotates cleanly if a model hits quota.",
-        )
-        st.caption("💚 Zero paid APIs or paid models. Works on Streamlit Community Cloud (Free).")
 
         st.markdown("---")
-        st.markdown("### ⚡ Quick Actions")
-        if st.button("🚀 Load Demo Sample", type="primary", width="stretch", key="sb_load_demo"):
-            load_demo_sample("prompt")
-            st.session_state["nav_page"] = "Transcript & AI Draft"
-            st.toast("Demo sample loaded with 2 placeholder site photos!", icon="🎉")
-            st.rerun()
-
-        c_d1, c_d2 = st.columns(2)
-        with c_d1:
-            if st.button("🇵🇰 Urdu Demo", width="stretch", key="sb_urdu_demo"):
-                load_demo_sample("prd_urdu")
-                st.session_state["nav_page"] = "Transcript & AI Draft"
-                st.rerun()
-        with c_d2:
-            if st.button("⚠️ Conflict Demo", width="stretch", key="sb_conflict_demo"):
-                load_demo_sample("conflict")
-                st.session_state["nav_page"] = "Review & Validate"
-                st.rerun()
-
-        sample_script = (
-            "=== SAMPLE CONSTRUCTION VOICE NOTE SCRIPTS (FOR DEMO/TESTING) ===\n\n"
-            "1) Mixed Roman Urdu (Default Demo):\n"
-            "Aaj Block A me 2nd floor ki slab ka concrete hua, 45 cubic meter, 12 mazdoor, 2 mistri, 1 pump, rain ki wajah se 2 ghanta delay hua.\n\n"
-            "2) Urdu + English (PRD Appendix A - Missing Location Test):\n"
-            "آج 30 cubic meter concrete pour کیا، 12 مزدور کام کر رہے تھے، لیکن بجلی کی خرابی کی وجہ سے دو گھنٹے کام بند رہا۔\n\n"
-            "3) English Conflict Test (FR-12):\n"
-            "Morning update: Block B ground floor slab concrete pouring 45 cubic meter completed, 12 mazdoor working, 1 pump. "
-            "Afternoon update: Supervisor said slab concrete pouring 38 cubic meter completed, 15 mazdoor present. "
-            "Electricity failure caused 2 hours delay.\n"
-        )
-        st.download_button(
-            "📥 Sample Audio Text",
-            data=sample_script.encode("utf-8"),
-            file_name="sample_site_voice_scripts.txt",
-            mime="text/plain",
-            width="stretch",
-            key="sb_dl_sample",
-        )
-
-        if st.button("🗑️ Clear All", width="stretch", key="sb_clear"):
-            clear_all_data()
-            st.toast("Report reset to blank Draft.", icon="🧹")
-            st.rerun()
+        st.markdown('<div style="font-size:0.72rem; font-weight:700; color:#94A3B8; letter-spacing:0.06em; margin-bottom:0.25rem;">WORKSPACE</div>', unsafe_allow_html=True)
+        for u_view, icon in [("Dashboard", "📊"), ("Report History", "🗂️"), ("Settings", "⚙️")]:
+            is_act = (cur == u_view)
+            if st.button(f"{icon}  {u_view}", type="primary" if is_act else "secondary", width="stretch", key=f"sb_util_{u_view}"):
+                if not is_act:
+                    navigate_to(u_view)
+                    st.rerun()
 
         st.markdown("---")
-        st.caption(
-            "🔒 **Privacy Notice (PRD §10.1):** Audio & text are sent to Groq API only when you click Transcribe/Extract. "
-            "Site photos are NOT sent to Groq LLM in this MVP. Avoid uploading confidential drawings or worker CNICs."
+        api_ok = bool(get_groq_api_key())
+        st.markdown(
+            f'<div style="font-size:0.78rem; color:#E2E8F0; line-height:1.5;">'
+            f'<b>API Status:</b> {"Live Groq Ready" if api_ok else "Offline / Demo Mode"}<br>'
+            f'<b>Report ID:</b> {html.escape(str(st.session_state["project_meta"].get("report_no", "")))}<br>'
+            f'<b>Revision:</b> Rev {st.session_state.get("revision_no", 1)}'
+            f'</div>',
+            unsafe_allow_html=True,
         )
 
 
-render_sidebar()
+def render_top_header_and_progress() -> None:
+    """One clean branded header and ONE single synced 5-step progress indicator (B04)."""
+    # Always verify content hash integrity before drawing status badge (B01)
+    invalidate_approval_if_changed("Edits detected since last approval.")
+    approved_now = is_currently_approved()
+    status_lbl = "Approved" if approved_now else st.session_state["approval_status"]
+    cur = st.session_state["current_screen"]
 
-
-# ==============================================================================
-# 6. PAGE RENDERERS (Steps 1–5 + Dashboard)
-# ==============================================================================
-def render_step1_new_report() -> None:
-    """FR-01: Create Report Metadata + Quick Demo Launchpad."""
     st.markdown(
-        '<div class="glass-card sec-card sec-header">'
-        '<div class="sec-title">📋 Step 1: Create New Daily Progress Report (Project Header)</div>'
-        '<div style="font-size:0.88rem; color:#52607A;">Apne project ki bunyadi maloomat darj karein — optional fields khali chhodein to "Not Reported" show hoga.</div>'
-        "</div>",
-        unsafe_allow_html=True,
-    )
-
-    meta = st.session_state["project_meta"]
-    col1, col2 = st.columns(2)
-    with col1:
-        project_name = st.text_input(
-            "Project Name * (Required)",
-            value=meta["project_name"],
-            placeholder="e.g., Aspire Commercial Plaza",
-            help="Yahan apna project ka naam likhein / Enter the official project title.",
-            key="inp_proj_name",
-        )
-        site_location = st.text_input(
-            "Site / Location * (Required)",
-            value=meta["site_location"],
-            placeholder="e.g., Block A, Gulberg III, Lahore",
-            help="Site ka address ya block likhein / Physical construction site location.",
-            key="inp_site_loc",
-        )
-        prepared_by = st.text_input(
-            "Prepared By * (Required)",
-            value=meta["prepared_by"],
-            placeholder="e.g., Engr. Ali Raza",
-            help="Report banane wale engineer ka naam / Name of site engineer preparing DPR.",
-            key="inp_prep_by",
-        )
-    with col2:
-        report_date = st.date_input(
-            "Report Date * (Required)",
-            value=meta["report_date"],
-            help="Kis din ki progress report hai / Report date (never inferred by AI).",
-            key="inp_rep_date",
-        )
-        auto_no = make_report_no(report_date, 1)
-        if report_date != meta["report_date"]:
-            meta["report_no"] = auto_no
-        report_no = st.text_input(
-            "Report No (Auto-generated)",
-            value=meta["report_no"] or auto_no,
-            help="Auto format: DPR-YYYY-MM-DD-001. Edit if your project uses a custom sequence.",
-            key="inp_rep_no",
-        )
-        reviewed_by = st.text_input(
-            "Reviewed By (Optional)",
-            value=meta["reviewed_by"],
-            placeholder="e.g., Project Manager / Resident Engineer",
-            help="Review karne wale senior engineer ka naam (optional).",
-            key="inp_rev_by",
-        )
-
-    weather = st.text_input(
-        "Weather / Site Conditions (Optional — leave blank if unknown)",
-        value=meta["weather"],
-        placeholder="e.g., Clear, 22°C OR Rainy afternoon",
-        help="Sirf verified mausam likhein; khali ho to 'Not Reported' dikhega.",
-        key="inp_weather",
-    )
-
-    # Auto-save live into session_state
-    meta.update(
-        {
-            "project_name": project_name,
-            "site_location": site_location,
-            "report_date": report_date,
-            "report_no": report_no,
-            "prepared_by": prepared_by,
-            "reviewed_by": reviewed_by,
-            "weather": weather,
-        }
-    )
-
-    # Language Overview Card (Tier 1 & Tier 2)
-    st.markdown(
-        """
-        <div class="glass-card sec-card sec-weather">
-            <div class="sec-title">🌍 Pakistan-Focused Multilingual Support (PRD §5.4)</div>
-            <div style="font-size:0.86rem; color:#2C3E50; line-height:1.55;">
-                <b>Tier 1 (Primary Test Set):</b> 🇵🇰 Urdu (اردو) • 🇬🇧 English • 🇵🇰 Sindhi (سنڌي) • 🇵🇰 Punjabi (پنجابی) • 🇵🇰 Pashto (پښتو)<br>
-                <b>Tier 2 (Best-Effort):</b> Saraiki • Balochi • Hindko • Brahui • Kashmiri • Shina<br>
-                <b>Code-Switched Speech:</b> Urdu-English, Sindhi-English, Punjabi-Urdu supported as test objective.<br>
-                <b>Output:</b> DPR drafted in English by default; original-language quotes preserved alongside extracted facts.
+        f"""
+        <div class="app-header">
+            <div>
+                <div class="app-brand">{BRAND_NAME}</div>
+                <div class="app-sub">{APP_TAGLINE}</div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:0.4rem; align-items:center;">
+                {origin_badge_html(st.session_state.get("data_origin", ""))}
+                {status_badge_html(status_lbl)}
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    b1, b2, b3 = st.columns([1.4, 1.1, 1.1])
-    with b1:
-        if st.button("Next → Step 2: Capture Voice & Photos", type="primary", width="stretch", key="btn_go_capture"):
-            st.session_state["nav_page"] = "Capture"
-            st.rerun()
-    with b2:
-        if st.button("🚀 Load Roman Urdu Demo", width="stretch", key="btn_home_demo"):
-            load_demo_sample("prompt")
-            st.session_state["nav_page"] = "Transcript & AI Draft"
-            st.rerun()
-    with b3:
-        if st.button("🇵🇰 Load Urdu Mixed Demo", width="stretch", key="btn_home_urdu_demo"):
-            load_demo_sample("prd_urdu")
-            st.session_state["nav_page"] = "Transcript & AI Draft"
-            st.rerun()
+    if st.session_state.get("approval_reset_notice"):
+        st.warning(f"⚠️ {st.session_state['approval_reset_notice']}")
 
+    # Show single 5-step progress strip on workflow screens only (no duplicate nav bars!)
+    if cur in WORKFLOW_STEPS:
+        cur_idx = WORKFLOW_STEPS.index(cur)
+        nodes = []
+        for idx, name in enumerate(WORKFLOW_STEPS):
+            if idx == cur_idx:
+                cls = "active"
+            elif approved_now or idx < cur_idx:
+                cls = "done"
+            else:
+                cls = ""
+            nodes.append(f'<div class="step-node {cls}">{idx + 1}. {name}</div>')
+        st.markdown(f'<div class="step-track">{"".join(nodes)}</div>', unsafe_allow_html=True)
 
-def render_step2_capture() -> None:
-    """FR-02, FR-03, FR-04, FR-06, FR-20: Language + Voice + Photos + Typed Fallback."""
     st.markdown(
-        '<div class="glass-card sec-card sec-progress">'
-        '<div class="sec-title">🎙️ Step 2: Capture Field Inputs (Voice + Photos + Text Fallback)</div>'
-        '<div style="font-size:0.88rem; color:#52607A;">Mobile ya laptop mic se awaaz record karein, audio file upload karein, camera/gallery se photos lagayein — ya seedha type karein!</div>'
-        "</div>",
+        '<div class="disclaimer-bar"><b>Accountability notice:</b> AI organizes reported site facts — the responsible engineer verifies and approves every report. Unstated facts stay blank or <i>Needs Confirmation</i>. Not a structural, safety, or contractual certification.</div>',
         unsafe_allow_html=True,
     )
 
-    # --- Language Selector (FR-04) ---
+
+# ==============================================================================
+# 12. FIVE-SCREEN SIMPLIFIED WORKFLOW
+# ==============================================================================
+def render_screen1_project_details() -> None:
+    """Screen 1: Required Project Details with strict B02 validation blocking Next."""
+    st.markdown('<div class="card"><div class="card-title">1. Project Details</div><div style="font-size:0.86rem;color:#4A5F72;">Enter required report header details before capturing site updates.</div></div>', unsafe_allow_html=True)
+
+    meta = st.session_state["project_meta"]
+    errs = validate_header_fields(meta) if st.session_state.get("show_header_errors") else {}
+
+    c1, c2 = st.columns(2)
+    with c1:
+        p_name = st.text_input("Project Name *", value=meta["project_name"], placeholder="e.g., Aspire Commercial Plaza", key="hdr_proj_name")
+        if "project_name" in errs and not p_name.strip():
+            st.markdown(f'<div class="field-err">{html.escape(errs["project_name"])}</div>', unsafe_allow_html=True)
+
+        s_loc = st.text_input("Site / Location *", value=meta["site_location"], placeholder="e.g., Block A, Gulberg III, Lahore", key="hdr_site_loc")
+        if "site_location" in errs and not s_loc.strip():
+            st.markdown(f'<div class="field-err">{html.escape(errs["site_location"])}</div>', unsafe_allow_html=True)
+
+        prep_by = st.text_input("Prepared By (Engineer) *", value=meta["prepared_by"], placeholder="e.g., Engr. Ali Raza", key="hdr_prep_by")
+        if "prepared_by" in errs and not prep_by.strip():
+            st.markdown(f'<div class="field-err">{html.escape(errs["prepared_by"])}</div>', unsafe_allow_html=True)
+
+    with c2:
+        r_date = st.date_input("Report Date *", value=meta["report_date"], key="hdr_rep_date")
+        if "report_date" in errs:
+            st.markdown(f'<div class="field-err">{html.escape(errs["report_date"])}</div>', unsafe_allow_html=True)
+
+        default_no = make_report_no(r_date, 1) if isinstance(r_date, dt.date) else meta["report_no"]
+        if r_date != meta["report_date"] and not st.session_state.get("hdr_rep_no_edited"):
+            meta["report_no"] = default_no
+        r_no = st.text_input("Report No (Auto-generated)", value=meta["report_no"] or default_no, key="hdr_rep_no")
+
+        rev_by = st.text_input("Reviewed By (Optional)", value=meta["reviewed_by"], placeholder="e.g., Resident Engineer / PM", key="hdr_rev_by")
+
+    weather = st.text_input("Weather / Site Conditions (Optional)", value=meta["weather"], placeholder="Leave blank if unknown (displays 'Not Reported')", key="hdr_weather")
+
+    # Save live and immediately check B01 approval invalidation
+    meta.update({
+        "project_name": p_name,
+        "site_location": s_loc,
+        "report_date": r_date,
+        "report_no": r_no.strip() or default_no,
+        "prepared_by": prep_by,
+        "reviewed_by": rev_by,
+        "weather": weather,
+    })
+    if invalidate_approval_if_changed("Project header updated."):
+        st.rerun()
+
+    st.write("")
+    b1, b2 = st.columns([1.4, 1.0])
+    with b1:
+        if st.button("Next: Capture Voice & Photos →", type="primary", width="stretch", key="s1_next"):
+            live_errs = validate_header_fields(meta)
+            if live_errs:
+                st.session_state["show_header_errors"] = True
+                st.error("Please fill all required fields marked with (*) before continuing.")
+                st.rerun()
+            else:
+                st.session_state["show_header_errors"] = False
+                navigate_to("Capture")
+                st.rerun()
+    with b2:
+        if st.button("Load Preloaded Demo Sample", type="secondary", width="stretch", key="s1_demo"):
+            load_demo_preset("audit_demo")
+            navigate_to("AI Draft")
+            st.rerun()
+
+
+def render_screen2_capture() -> None:
+    """Screen 2: Voice Record/Upload (strict 25 MB limit B05), Photos, and Typed Fallback."""
+    st.markdown('<div class="card"><div class="card-title">2. Capture Field Update</div><div style="font-size:0.86rem;color:#4A5F72;">Record a voice note, upload audio (max 25 MB), add site photos, or type your update.</div></div>', unsafe_allow_html=True)
+
+    # Language selector
     lang_keys = list(LANGUAGES.keys())
-    lang_display = {k: f"{v['flag']} {k} ({v['native']}) — {v['tier']}" for k, v in LANGUAGES.items()}
+    cur_lang = st.session_state["selected_language"]
     sel_lang = st.selectbox(
-        "Spoken / Input Language (Boli muntakhib karein)",
+        "Spoken / Input Language",
         options=lang_keys,
-        index=lang_keys.index(st.session_state["selected_language"]) if st.session_state["selected_language"] in lang_keys else 0,
-        format_func=lambda k: lang_display[k],
-        help="Auto-Detect chunein ya Tier 1 language select karein. Tier 2 languages best-effort hain.",
-        key="capture_lang_select",
+        index=lang_keys.index(cur_lang) if cur_lang in lang_keys else 0,
+        format_func=lambda k: f"{k} ({LANGUAGES[k]['native']}) — {LANGUAGES[k]['tier']}",
+        key="cap_lang_sel",
     )
     st.session_state["selected_language"] = sel_lang
-    l_meta = LANGUAGES[sel_lang]
-    if "Tier 2" in l_meta["tier"]:
-        st.warning(f"⚠️ **{sel_lang} ({l_meta['native']})** is Tier 2 (Best-Effort). {l_meta['hint']}")
-    else:
-        st.caption(f"ℹ️ {l_meta['hint']}")
+    if LANGUAGES[sel_lang]["tier"] == "Tier 2":
+        st.warning(f"{sel_lang}: {LANGUAGES[sel_lang]['hint']}")
 
-    col_voice, col_photos = st.columns(2)
+    col_v, col_p = st.columns(2)
 
-    # --- LEFT: Voice Record / Upload ---
-    with col_voice:
-        st.markdown(
-            '<div class="glass-card sec-card sec-manpower">'
-            '<div class="sec-title">🎤 Voice Update (Record or Upload Audio)</div>'
-            '<div style="font-size:0.82rem; color:#52607A;">Supports: mp3, m4a, wav, webm, ogg, flac (max 25 MB)</div>'
-            "</div>",
-            unsafe_allow_html=True,
-        )
-
-        # In-browser voice recording (FR-03 & FR-20)
+    # --- VOICE CAPTURE (F06 + B05) ---
+    with col_v:
+        st.markdown('<div class="card"><div class="card-title">Voice Note (Record or Upload)</div>', unsafe_allow_html=True)
         if MIC_RECORDER_AVAILABLE:
-            st.markdown('<span class="badge badge-live"><span class="live-dot"></span> Mic Ready — Tap to Record</span>', unsafe_allow_html=True)
             try:
                 rec = mic_recorder(
-                    start_prompt="🎙️ Start Recording",
-                    stop_prompt="⏹️ Stop Recording",
+                    start_prompt="Start Recording",
+                    stop_prompt="Stop Recording",
                     just_once=False,
                     use_container_width=True,
-                    key="dpr_mic_recorder",
+                    key=f"mic_rec_{st.session_state['mic_reset_counter']}",
                 )
                 if rec and isinstance(rec, dict) and rec.get("bytes"):
-                    fmt = rec.get("format") or "webm"
-                    st.session_state["audio_bytes"] = rec["bytes"]
-                    st.session_state["audio_filename"] = f"recorded_note.{fmt}"
-                    st.session_state["audio_source"] = "recorded"
-                    st.session_state["audio_error"] = None
-                    st.success(f"✅ Voice recorded ({len(rec['bytes'])/1024:.1f} KB, .{fmt})")
-            except Exception as exc:
-                st.warning(f"Mic recorder unavailable on this browser ({exc}). Please use Audio Upload below.")
+                    raw_rec = rec["bytes"]
+                    if len(raw_rec) > MAX_AUDIO_BYTES:
+                        st.error(f"Recording exceeds the {MAX_AUDIO_MB} MB limit.")
+                    else:
+                        fmt = rec.get("format") or "webm"
+                        st.session_state["audio_bytes"] = raw_rec
+                        st.session_state["audio_filename"] = f"recorded_note.{fmt}"
+                        st.session_state["audio_source"] = "recorded"
+            except Exception:
+                st.warning("Microphone unavailable on this browser. Please upload an audio file or type below.")
         else:
-            st.info("Install `streamlit-mic-recorder` for live browser recording. Use Audio File Upload below.")
+            st.info("Live recording component unavailable. Use Audio Upload or Typed Input below.")
 
-        # Audio file upload fallback (FR-02)
-        uploaded_audio = st.file_uploader(
-            "Or Upload Audio File (Max 25 MB)",
-            type=None,  # Validate manually so invalid types produce friendly error!
-            help="Allowed: mp3, m4a, wav, webm, ogg, flac. Invalid/oversized files are handled gracefully.",
-            key="capture_audio_upload",
+        st.markdown('<div class="audio-uploader-wrap">', unsafe_allow_html=True)
+        up_audio = st.file_uploader(
+            f"Upload Audio File (Max {MAX_AUDIO_MB} MB)",
+            type=None,
+            help=f"Allowed: {', '.join(e.upper() for e in ALLOWED_AUDIO_EXTS)}. Strictly capped at {MAX_AUDIO_MB} MB.",
+            key="cap_audio_uploader",
         )
-        if uploaded_audio is not None:
-            ext = Path(uploaded_audio.name).suffix.lower().lstrip(".")
-            raw = uploaded_audio.getvalue()
+        st.markdown("</div>", unsafe_allow_html=True)
+
+        if up_audio is not None:
+            ext = Path(up_audio.name).suffix.lower().lstrip(".")
+            raw_a = up_audio.getvalue()
             if ext not in ALLOWED_AUDIO_EXTS:
-                st.error(f"❌ Invalid audio file `.{ext}`! Allowed formats: {', '.join(ALLOWED_AUDIO_EXTS)}.")
-                st.session_state["audio_error"] = f"Invalid file type: .{ext}"
-            elif len(raw) > MAX_AUDIO_BYTES:
-                st.error(f"❌ Audio too large ({len(raw)/(1024*1024):.1f} MB). Maximum allowed is {MAX_AUDIO_MB} MB.")
-                st.session_state["audio_error"] = "Oversized audio file"
+                st.error(f"Unsupported audio format '.{ext}'. Allowed: {', '.join(e.upper() for e in ALLOWED_AUDIO_EXTS)}.")
+            elif len(raw_a) > MAX_AUDIO_BYTES:
+                st.error(f"File size {len(raw_a)/(1024*1024):.1f} MB exceeds the {MAX_AUDIO_MB} MB limit. Please trim or compress the file.")
             else:
-                st.session_state["audio_bytes"] = raw
-                st.session_state["audio_filename"] = uploaded_audio.name
+                st.session_state["audio_bytes"] = raw_a
+                st.session_state["audio_filename"] = up_audio.name
                 st.session_state["audio_source"] = "upload"
-                st.session_state["audio_error"] = None
-                st.success(f"🎧 Attached: `{uploaded_audio.name}` ({len(raw)/1024:.1f} KB)")
 
         if st.session_state["audio_bytes"]:
-            ext_p = Path(st.session_state["audio_filename"]).suffix.lower().lstrip(".") or "webm"
-            st.audio(st.session_state["audio_bytes"], format=f"audio/{ext_p}")
-            if st.button("⚡ Transcribe Audio with Groq Whisper", type="primary", width="stretch", key="btn_transcribe_now"):
-                api_key = get_groq_api_key()
-                with st.spinner("Transcribing audio via Groq Whisper..."):
-                    show_lottie("transcribe", height=95, fallback_emoji="🏗️", caption="AI Whisper transcribing your voice note...")
-                    res = transcribe_audio(
-                        st.session_state["audio_bytes"],
-                        st.session_state["audio_filename"],
-                        st.session_state["selected_language"],
-                        api_key,
-                        st.session_state["whisper_model"],
-                    )
-                if res["ok"]:
-                    st.session_state["original_transcript"] = res["text"]
-                    st.session_state["corrected_transcript"] = res["text"]
-                    st.session_state["normalized_transcript"] = normalize_transcript(res["text"])
-                    st.session_state["detected_language"] = res["language"]
-                    st.session_state["transcript_confidence"] = res["confidence"]
-                    st.session_state["transcription_mode"] = "groq"
-                    st.session_state["last_api_error"] = None
-                    st.success("✅ Transcription complete! Opening Step 3...")
-                    st.session_state["nav_page"] = "Transcript & AI Draft"
+            a_ext = Path(st.session_state["audio_filename"]).suffix.lower().lstrip(".") or "webm"
+            st.audio(st.session_state["audio_bytes"], format=f"audio/{a_ext}")
+            st.caption(f"Attached: {st.session_state['audio_filename']} ({len(st.session_state['audio_bytes'])/1024:.0f} KB)")
+            ab1, ab2 = st.columns([1.6, 1.0])
+            with ab1:
+                if st.button("Transcribe Audio", type="primary", width="stretch", disabled=st.session_state["is_processing"], key="btn_transcribe"):
+                    st.session_state["is_processing"] = True
+                    with st.spinner("Transcribing audio via Groq Whisper..."):
+                        res = transcribe_audio(
+                            st.session_state["audio_bytes"],
+                            st.session_state["audio_filename"],
+                            st.session_state["selected_language"],
+                            get_groq_api_key(),
+                            st.session_state["whisper_model"],
+                        )
+                    st.session_state["is_processing"] = False
+                    if res["ok"]:
+                        st.session_state["original_transcript"] = res["text"]
+                        st.session_state["corrected_transcript"] = res["text"]
+                        st.session_state["normalized_transcript"] = normalize_transcript_helper(res["text"])
+                        st.session_state["detected_language"] = res["language"]
+                        st.session_state["transcript_confidence"] = res["confidence"]
+                        st.session_state["last_api_error"] = None
+                        invalidate_approval_if_changed("New audio transcript replaced previous text.")
+                        st.success("Transcription complete.")
+                    else:
+                        st.session_state["last_api_error"] = res["error"]
+                        st.error(res["error"])
+            with ab2:
+                if st.button("Delete / Re-record", type="secondary", width="stretch", key="btn_del_audio"):
+                    st.session_state["audio_bytes"] = None
+                    st.session_state["audio_filename"] = ""
+                    st.session_state["mic_reset_counter"] += 1
                     st.rerun()
-                else:
-                    st.session_state["last_api_error"] = res["error"]
-                    st.error(f"❌ {res['error']}")
+        st.markdown("</div>", unsafe_allow_html=True)
 
-    # --- RIGHT: Site Photos (Gallery + Camera on Mobile) ---
-    with col_photos:
-        st.markdown(
-            '<div class="glass-card sec-card sec-photos">'
-            '<div class="sec-title">📸 Site Photos (Gallery Upload or Mobile Camera)</div>'
-            '<div style="font-size:0.82rem; color:#52607A;">Photos are NEVER auto-assigned — you confirm each photo-to-activity link in Review.</div>'
-            "</div>",
-            unsafe_allow_html=True,
-        )
-
-        uploaded_imgs = st.file_uploader(
-            "Upload Site Photos (JPG, PNG, WEBP)",
+    # --- PHOTO CAPTURE (B07 stable photo entries) ---
+    with col_p:
+        st.markdown('<div class="card"><div class="card-title">Site Photos (Gallery or Camera)</div>', unsafe_allow_html=True)
+        st.markdown('<div class="photo-uploader-wrap">', unsafe_allow_html=True)
+        up_imgs = st.file_uploader(
+            f"Upload Site Photos (Max {MAX_IMAGE_MB} MB each)",
             accept_multiple_files=True,
-            type=None,  # Validate manually for graceful error handling (FR-06)
-            help="Mobile par gallery se multiple site photos select karein.",
-            key="capture_photo_upload",
+            type=None,
+            key="cap_photo_uploader",
         )
-        if uploaded_imgs:
-            existing_names = {p["filename"] for p in st.session_state["photos"]}
-            for up in uploaded_imgs:
-                ext = Path(up.name).suffix.lower().lstrip(".")
+        st.markdown("</div>", unsafe_allow_html=True)
+
+        if up_imgs:
+            existing = {p["filename"] for p in st.session_state["photos"]}
+            added_any = False
+            for f in up_imgs:
+                ext = Path(f.name).suffix.lower().lstrip(".")
                 if ext not in ALLOWED_IMAGE_EXTS:
-                    st.warning(f"⚠️ Skipped unsupported file `{up.name}`. Allowed: {', '.join(ALLOWED_IMAGE_EXTS)}.")
+                    st.warning(f"Skipped unsupported file '{f.name}'.")
                     continue
-                if up.name in existing_names:
+                if f.name in existing:
+                    continue
+                raw_i = f.getvalue()
+                if len(raw_i) > MAX_IMAGE_BYTES:
+                    st.warning(f"Skipped '{f.name}' ({len(raw_i)/(1024*1024):.1f} MB exceeds {MAX_IMAGE_MB} MB limit).")
                     continue
                 try:
-                    raw_img = up.getvalue()
-                    # Verify valid image via Pillow
-                    Image.open(io.BytesIO(raw_img)).verify()
+                    Image.open(io.BytesIO(raw_i)).verify()
                     pid = f"PH-{len(st.session_state['photos']) + 1:02d}"
-                    st.session_state["photos"].append(
-                        {
-                            "id": pid,
-                            "filename": up.name,
-                            "bytes": raw_img,
-                            "ext": ext,
-                            "caption": "",
-                            "activity_ref": "Unassigned Photo Bucket",
-                            "capture_date": str(st.session_state["project_meta"]["report_date"]),
-                            "is_demo": False,
-                        }
-                    )
-                    existing_names.add(up.name)
+                    st.session_state["photos"].append({
+                        "id": pid, "filename": f.name, "bytes": raw_i, "ext": ext,
+                        "caption": "", "activity_id": UNASSIGNED_ID,
+                        "capture_date": str(st.session_state["project_meta"]["report_date"]), "is_demo": False,
+                    })
+                    existing.add(f.name)
+                    added_any = True
                 except Exception:
-                    st.error(f"❌ Could not read image `{up.name}` — file may be corrupt.")
+                    st.error(f"Could not read '{f.name}' — file may be corrupt.")
+            if added_any:
+                invalidate_approval_if_changed("New photo(s) added.")
 
-        with st.expander("📷 Take Photo with Device Camera (Mobile / Webcam)", expanded=False):
-            cam_photo = st.camera_input("Capture Site Photo", key="capture_camera_input")
-            if cam_photo is not None:
-                cname = f"camera_{dt.datetime.now().strftime('%H%M%S')}.jpg"
-                raw_cam = cam_photo.getvalue()
-                if not any(p["bytes"] == raw_cam for p in st.session_state["photos"]):
+        with st.expander("Take Photo with Camera (Mobile / Webcam)", expanded=False):
+            cam = st.camera_input("Camera", key="cap_cam_input")
+            if cam is not None:
+                raw_c = cam.getvalue()
+                if not any(p["bytes"] == raw_c for p in st.session_state["photos"]):
                     pid = f"PH-{len(st.session_state['photos']) + 1:02d}"
-                    st.session_state["photos"].append(
-                        {
-                            "id": pid,
-                            "filename": cname,
-                            "bytes": raw_cam,
-                            "ext": "jpg",
-                            "caption": "Captured via device camera",
-                            "activity_ref": "Unassigned Photo Bucket",
-                            "capture_date": str(st.session_state["project_meta"]["report_date"]),
-                            "is_demo": False,
-                        }
-                    )
-                    st.success(f"📸 Captured `{cname}`!")
+                    st.session_state["photos"].append({
+                        "id": pid, "filename": f"camera_{dt.datetime.now().strftime('%H%M%S')}.jpg",
+                        "bytes": raw_c, "ext": "jpg", "caption": "Captured via device camera",
+                        "activity_id": UNASSIGNED_ID, "capture_date": str(st.session_state["project_meta"]["report_date"]), "is_demo": False,
+                    })
+                    invalidate_approval_if_changed("Camera photo added.")
 
-        # Photo Thumbnail Preview + Delete Option (FR-06)
         if st.session_state["photos"]:
-            st.markdown(f"**Attached Photos ({len(st.session_state['photos'])}):**")
-            to_delete: Optional[int] = None
+            st.caption(f"{len(st.session_state['photos'])} photo(s) attached — link them to activities during Review.")
             pcols = st.columns(2)
+            del_idx = None
             for idx, p in enumerate(st.session_state["photos"]):
                 with pcols[idx % 2]:
                     st.image(p["bytes"], caption=f"{p['id']}: {p['filename']}", width="stretch")
-                    if st.button(f"🗑️ Remove {p['id']}", key=f"del_photo_{idx}_{p['id']}", width="stretch"):
-                        to_delete = idx
-            if to_delete is not None:
-                st.session_state["photos"].pop(to_delete)
+                    if st.button(f"Remove {p['id']}", key=f"cap_rm_{p['id']}_{idx}", width="stretch"):
+                        del_idx = idx
+            if del_idx is not None:
+                st.session_state["photos"].pop(del_idx)
+                invalidate_approval_if_changed("Photo removed.")
                 st.rerun()
-        else:
-            st.caption("No photos attached yet.")
+        st.markdown("</div>", unsafe_allow_html=True)
 
-    # --- Typed / Pasted Fallback (Urdu, Sindhi, Pashto, Shahmukhi, Roman Urdu, English) ---
-    st.markdown("---")
-    st.markdown(
-        '<div class="glass-card sec-card sec-materials">'
-        '<div class="sec-title">⌨️ Typed / Pasted Site Update (Fallback or Direct Input)</div>'
-        '<div style="font-size:0.84rem; color:#52607A;">Accepts Arabic-script (اردو، سنڌي، پنجابی، پښتو), Roman Urdu, and English if audio fails or noisy site prevents recording.</div>'
-        "</div>",
-        unsafe_allow_html=True,
-    )
-    typed_text = st.text_area(
-        "Type or paste your site update here",
+    # --- TYPED FALLBACK ---
+    st.markdown('<div class="card"><div class="card-title">Typed / Pasted Site Update (Fallback or Direct Entry)</div>', unsafe_allow_html=True)
+    typed = st.text_area(
+        "Site Update (Urdu, Sindhi, Punjabi, Pashto, Roman Urdu, or English)",
         value=st.session_state["original_transcript"],
-        height=130,
-        placeholder="Example: Aaj Block A me 2nd floor ki slab ka concrete hua, 45 cubic meter, 12 mazdoor, 2 mistri, 1 pump, rain ki wajah se 2 ghanta delay hua",
-        help="Yahan site ki update Urdu, Roman Urdu, Sindhi, Punjabi, Pashto ya English mein likhein.",
-        key="capture_typed_fallback",
+        height=120,
+        placeholder="Example: Aaj Block A ki second floor slab mein 45 cubic meter concrete dala gaya. 12 mazdoor, 2 mistri aur 1 concrete pump tha. Barish ki wajah se 2 ghantay kaam ruka.",
+        key="cap_typed_text",
     )
-    if is_rtl_text(typed_text):
-        st.markdown(f'<div class="rtl-box" dir="rtl">{html.escape(typed_text)}</div>', unsafe_allow_html=True)
+    if is_rtl_text(typed):
+        st.markdown(f'<div class="rtl-quote" dir="rtl">{html.escape(typed)}</div>', unsafe_allow_html=True)
+    st.markdown("</div>", unsafe_allow_html=True)
 
-    c1, c2 = st.columns([1.4, 1.0])
-    with c1:
-        if st.button("Proceed → Step 3: Transcript & AI Draft", type="primary", width="stretch", key="btn_cap_next"):
-            if typed_text.strip() != st.session_state["original_transcript"].strip():
-                st.session_state["original_transcript"] = typed_text.strip()
-                st.session_state["corrected_transcript"] = typed_text.strip()
-                st.session_state["normalized_transcript"] = normalize_transcript(typed_text.strip())
-                st.session_state["transcription_mode"] = "manual"
-                if st.session_state["detected_language"] == "Not detected yet":
+    nb1, nb2 = st.columns([1.0, 1.4])
+    with nb1:
+        if st.button("← Back: Project Details", type="secondary", width="stretch", key="s2_back"):
+            navigate_to("Project Details")
+            st.rerun()
+    with nb2:
+        if st.button("Next: AI Draft →", type="primary", width="stretch", key="s2_next"):
+            if typed.strip() != st.session_state["original_transcript"].strip():
+                st.session_state["original_transcript"] = typed.strip()
+                st.session_state["corrected_transcript"] = typed.strip()
+                st.session_state["normalized_transcript"] = normalize_transcript_helper(typed.strip())
+                if st.session_state["detected_language"] == "Not detected":
                     st.session_state["detected_language"] = st.session_state["selected_language"]
-            st.session_state["nav_page"] = "Transcript & AI Draft"
-            st.rerun()
-    with c2:
-        if st.button("🚀 Fill Roman Urdu Demo Update", width="stretch", key="btn_cap_demo"):
-            load_demo_sample("prompt")
-            st.session_state["nav_page"] = "Transcript & AI Draft"
+                invalidate_approval_if_changed("Site update text edited.")
+            navigate_to("AI Draft")
             st.rerun()
 
 
-def render_step3_transcript_and_extract() -> None:
-    """FR-05, FR-08..12, Bounded Clarification Loop (max 3 rounds)."""
-    st.markdown(
-        '<div class="glass-card sec-card sec-equipment">'
-        '<div class="sec-title">🤖 Step 3: Transcript Correction, AI Extraction & Validation Flags</div>'
-        '<div style="font-size:0.88rem; color:#52607A;">Pehle transcript check aur durust karein, phir AI draft extract karein. Agar API key na ho to Rule-Based Fallback automatically kaam karega.</div>'
-        "</div>",
-        unsafe_allow_html=True,
-    )
+def render_screen3_ai_draft() -> None:
+    """Screen 3: Concise AI Draft summary, live/fallback extraction, and collapsed verbatim transcript."""
+    st.markdown('<div class="card"><div class="card-title">3. AI Draft & Extraction</div><div style="font-size:0.86rem;color:#4A5F72;">Review or correct the transcript, extract structured facts in English, and resolve any missing-fact questions.</div></div>', unsafe_allow_html=True)
 
     if st.session_state.get("last_api_error"):
-        st.error(f"⚠️ Last API Notice: {st.session_state['last_api_error']}")
-        if st.button("🔄 Retry with Groq API", key="btn_retry_api"):
-            st.session_state["last_api_error"] = None
-            st.rerun()
+        st.warning(f"API Notice: {st.session_state['last_api_error']}")
 
-    # Language & Confidence Badges
-    conf_label = st.session_state["transcript_confidence"] or "Not provided / Manual"
-    det_lang = st.session_state["detected_language"]
-    st.markdown(
-        f"""
-        <div style="display:flex; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.7rem;">
-            <span class="badge badge-draft">🌐 Detected: {html.escape(str(det_lang))}</span>
-            <span class="badge badge-source">📊 Confidence: {html.escape(str(conf_label))}</span>
-            <span class="badge badge-edited">⚙️ Extractor: {html.escape(st.session_state['extraction_mode'] or 'Pending')}</span>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # FR-05: Editable Transcript (keeps original untouched for traceability!)
-    col_tr, col_norm = st.columns([1.45, 1.0])
-    with col_tr:
-        edited_tr = st.text_area(
-            "Editable Transcript (Engineer Review Before/After Extraction)",
+    # Editable transcript collapsed neatly once extracted so field engineers see the summary first!
+    has_data = any(st.session_state["dpr_data"].get(k) for k in ("activities", "manpower", "equipment", "delays"))
+    with st.expander("Source Transcript & Correction", expanded=not has_data):
+        corr = st.text_area(
+            "Editable Transcript (original verbatim copy stays locked for traceability)",
             value=st.session_state["corrected_transcript"] or st.session_state["original_transcript"],
-            height=155,
-            placeholder="Record audio in Capture tab, load Demo Sample, or type your update here...",
-            help="Agar Whisper ne koi lafz ghalat likha ho to yahan seedha theek kar dein.",
-            key="txt_edit_transcript",
+            height=130,
+            key="s3_edit_tr",
         )
-        st.session_state["corrected_transcript"] = edited_tr
-        if is_rtl_text(edited_tr):
-            st.markdown("**RTL Preview (Arabic Script):**")
-            st.markdown(f'<div class="rtl-box" dir="rtl">{html.escape(edited_tr)}</div>', unsafe_allow_html=True)
+        if corr != st.session_state["corrected_transcript"]:
+            st.session_state["corrected_transcript"] = corr
+            invalidate_approval_if_changed("Transcript edited.")
+        if is_rtl_text(corr):
+            st.markdown(f'<div class="rtl-quote" dir="rtl">{html.escape(corr)}</div>', unsafe_allow_html=True)
+        if st.session_state["original_transcript"] and st.session_state["original_transcript"] != corr:
+            st.caption("Original verbatim transcript preserved in Appendix.")
 
-    with col_norm:
-        with st.expander("🔍 Original Verbatim Transcript (Locked Audit Copy)", expanded=True):
-            orig = st.session_state["original_transcript"] or "(No original transcript recorded)"
-            if is_rtl_text(orig):
-                st.markdown(f'<div class="rtl-box" dir="rtl">{html.escape(orig)}</div>', unsafe_allow_html=True)
-            else:
-                st.markdown(f'<div class="ltr-quote">{html.escape(orig)}</div>', unsafe_allow_html=True)
-        norm_now = normalize_transcript(edited_tr)
-        st.session_state["normalized_transcript"] = norm_now
-        with st.expander("🧰 Normalized Construction Terms (Stage B)", expanded=False):
-            st.caption(norm_now or "Empty")
-
-    # Extract buttons: Groq LLM + Deterministic Fallback
-    ex1, ex2, ex3 = st.columns([1.3, 1.2, 0.9])
-    with ex1:
-        if st.button("🤖 Extract Structured DPR (Groq Free LLM)", type="primary", width="stretch", key="btn_extract_groq"):
-            if not edited_tr.strip():
-                st.warning("Transcript is empty! Please type or record a site update first.")
+    eb1, eb2 = st.columns([1.4, 1.0])
+    with eb1:
+        if st.button("Extract with Groq Free AI", type="primary", width="stretch", disabled=st.session_state["is_processing"], key="btn_ext_ai"):
+            txt = (st.session_state["corrected_transcript"] or st.session_state["original_transcript"]).strip()
+            if not txt:
+                st.warning("No transcript yet. Go back to Capture or type an update above.")
             else:
                 if not st.session_state["original_transcript"].strip():
-                    st.session_state["original_transcript"] = edited_tr.strip()
-                api_key = get_groq_api_key()
-                with st.spinner("Extracting strictly factual JSON via Groq Free LLM..."):
-                    show_lottie("extract", height=90, fallback_emoji="🤖", caption="Free AI Extracting facts (no guessing!)...")
-                    if api_key:
-                        res = extract_with_groq(edited_tr, st.session_state["selected_language"], api_key, st.session_state["llm_model"])
-                    else:
-                        res = {"ok": False, "error": "No Groq API key — running free offline Rule-Based Fallback Extractor."}
+                    st.session_state["original_transcript"] = txt
+                st.session_state["is_processing"] = True
+                with st.spinner("Extracting structured facts via Groq Free AI..."):
+                    res = extract_with_groq(txt, st.session_state["selected_language"], get_groq_api_key(), st.session_state["llm_model"])
+                st.session_state["is_processing"] = False
                 if res["ok"]:
                     st.session_state["dpr_data"] = res["data"]
+                    st.session_state["data_origin"] = "live_ai"
+                    st.session_state["model_used_last"] = res.get("model_used", "")
                     st.session_state["detected_language"] = res.get("detected_language", st.session_state["detected_language"])
                     if res.get("confidence"):
                         st.session_state["transcript_confidence"] = res["confidence"]
-                    used_m = res.get("model_used", st.session_state["llm_model"])
-                    st.session_state["model_used_last"] = used_m
-                    st.session_state["extraction_mode"] = f"groq ({used_m})"
                     st.session_state["last_api_error"] = None
-                    st.success(f"✅ Extracted & Pydantic-validated using free model `{used_m}`!")
+                    invalidate_approval_if_changed("Re-extracted report using Groq AI.")
+                    st.success(f"Extracted with Live AI ({res.get('model_used')}).")
                 else:
                     st.session_state["last_api_error"] = res["error"]
-                    st.session_state["dpr_data"] = fallback_extractor(edited_tr, st.session_state["selected_language"])
-                    st.session_state["extraction_mode"] = "fallback"
-                    st.warning(f"⚠️ {res['error']} — Extracted using local Rule-Based Fallback so workflow continues smoothly!")
-                st.session_state["validation_flags"] = validate_report(
-                    st.session_state["project_meta"], st.session_state["dpr_data"], st.session_state["photos"]
-                )
-                st.session_state["approval_status"] = (
-                    "Needs Clarification"
-                    if any(f["required"] for f in st.session_state["validation_flags"])
-                    else "Draft"
-                )
+                    st.session_state["dpr_data"] = fallback_extractor(txt)
+                    st.session_state["data_origin"] = "fallback"
+                    st.session_state["model_used_last"] = "Rule-Based Fallback"
+                    invalidate_approval_if_changed("Re-extracted report using Rule-Based Fallback.")
+                    st.warning(f"{res['error']} — Draft generated via Rule-Based Fallback.")
+                st.session_state["validation_flags"] = validate_report(st.session_state["project_meta"], st.session_state["dpr_data"], st.session_state["photos"])
                 st.rerun()
-
-    with ex2:
-        if st.button("🧩 Run Rule-Based Fallback (Offline)", width="stretch", key="btn_extract_fallback"):
-            if not edited_tr.strip():
-                st.warning("Transcript is empty!")
+    with eb2:
+        if st.button("Use Rule-Based Fallback (Offline)", type="secondary", width="stretch", key="btn_ext_fb"):
+            txt = (st.session_state["corrected_transcript"] or st.session_state["original_transcript"]).strip()
+            if not txt:
+                st.warning("No transcript yet. Type an update first.")
             else:
                 if not st.session_state["original_transcript"].strip():
-                    st.session_state["original_transcript"] = edited_tr.strip()
-                st.session_state["dpr_data"] = fallback_extractor(edited_tr, st.session_state["selected_language"])
-                st.session_state["extraction_mode"] = "fallback"
-                st.session_state["validation_flags"] = validate_report(
-                    st.session_state["project_meta"], st.session_state["dpr_data"], st.session_state["photos"]
-                )
-                st.session_state["approval_status"] = (
-                    "Needs Clarification"
-                    if any(f["required"] for f in st.session_state["validation_flags"])
-                    else "Draft"
-                )
-                st.success("✅ Offline regex extraction completed!")
+                    st.session_state["original_transcript"] = txt
+                st.session_state["dpr_data"] = fallback_extractor(txt)
+                st.session_state["data_origin"] = "fallback"
+                st.session_state["model_used_last"] = "Rule-Based Fallback"
+                st.session_state["last_api_error"] = None
+                invalidate_approval_if_changed("Re-extracted via offline fallback.")
+                st.session_state["validation_flags"] = validate_report(st.session_state["project_meta"], st.session_state["dpr_data"], st.session_state["photos"])
+                st.success("Offline fallback extraction complete.")
                 st.rerun()
 
-    with ex3:
-        if st.button("Next → Review", width="stretch", key="btn_s3_next"):
-            st.session_state["nav_page"] = "Review & Validate"
-            st.rerun()
-
-    # Re-run deterministic validation cleanly
-    flags = validate_report(st.session_state["project_meta"], st.session_state["dpr_data"], st.session_state["photos"])
+    # Compact English-Normalized Draft Summary
+    d = st.session_state["dpr_data"]
+    flags = validate_report(st.session_state["project_meta"], d, st.session_state["photos"])
     st.session_state["validation_flags"] = flags
 
-    # --- Show Validation Flags (FR-11 & FR-12) ---
-    st.markdown("---")
-    st.markdown(f"### 🚦 Validation Flags ({len(flags)}) — Required vs Optional")
-    if flags:
-        for fl in flags:
-            cls = "flag-error" if fl["severity"] == "error" else ("flag-warning" if fl["severity"] == "warning" else "flag-info")
-            req_tag = "REQUIRED" if fl.get("required") else "OPTIONAL"
-            icon = "🔴" if fl["severity"] == "error" else ("🟡" if fl["severity"] == "warning" else "🔵")
-            st.markdown(
-                f"""
-                <div class="flag-card {cls}">
-                    <b>{icon} [{fl['id']}] {html.escape(fl['type'])} • {req_tag} — {html.escape(fl['field'])}</b><br>
-                    {html.escape(fl['message'])}<br>
-                    <span style="color:#455A64; font-size:0.82rem;">💡 {html.escape(fl['suggestion'])}</span>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-    else:
-        st.success("✅ No missing required fields or conflicts flagged!")
-
-    # --- Quick AI Draft Snapshot ---
-    d = st.session_state["dpr_data"]
-    with st.expander("📄 View Extracted Structured Draft Summary (Source Traceability)", expanded=True):
-        sc1, sc2 = st.columns(2)
-        with sc1:
-            st.markdown("**🏗️ Activities**")
+    if has_data:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown('<div class="card"><div class="card-title">Activities & Quantities</div>', unsafe_allow_html=True)
             for a in d.get("activities", []):
-                q_str = f"{a['quantity']} {a.get('unit') or ''}" if a.get("quantity") is not None else "Needs Confirmation"
-                st.markdown(f"- **{safe_esc(a.get('activity'), 'Needs Confirmation')}** | Loc: `{safe_esc(a.get('location'), 'Needs Conf.')}` | Qty: `{q_str}` {provenance_badge_html(a.get('provenance',''))}", unsafe_allow_html=True)
+                q_s = f"{a['quantity']:g} {a.get('unit') or ''}".strip() if a.get("quantity") is not None else "Needs Confirmation"
+                st.markdown(f"**{safe_esc(a.get('activity'), 'Needs Confirmation')}** — `{q_s}`  \nLocation: {safe_esc(a.get('location'), 'Needs Confirmation')}")
                 if a.get("evidence_quote"):
                     st.markdown(render_quote_html(a["evidence_quote"]), unsafe_allow_html=True)
             if not d.get("activities"):
                 st.caption("None extracted.")
+            st.markdown("</div>", unsafe_allow_html=True)
 
-            st.markdown("**👷 Manpower**")
+            st.markdown('<div class="card"><div class="card-title">Workforce</div>', unsafe_allow_html=True)
             for m in d.get("manpower", []):
-                st.markdown(f"- **{safe_esc(m.get('trade'), 'Needs Conf.')}**: `{safe_esc(m.get('headcount'), '?')}` {provenance_badge_html(m.get('provenance',''))}", unsafe_allow_html=True)
+                st.markdown(f"- **{safe_esc(m.get('trade'))}**: {safe_esc(m.get('headcount'), '?')}")
             if not d.get("manpower"):
-                st.caption("None extracted.")
+                st.caption("Not Reported.")
+            st.markdown("</div>", unsafe_allow_html=True)
 
-        with sc2:
-            st.markdown("**🚜 Equipment**")
+        with c2:
+            st.markdown('<div class="card"><div class="card-title">Equipment</div>', unsafe_allow_html=True)
             for e in d.get("equipment", []):
-                st.markdown(f"- **{safe_esc(e.get('type'))}**: `{safe_esc(e.get('count'), '-')}` ({safe_esc(e.get('status'), 'Not Reported')}) {provenance_badge_html(e.get('provenance',''))}", unsafe_allow_html=True)
+                st.markdown(f"- **{safe_esc(e.get('type'))}**: {safe_esc(e.get('count'), '-')} ({safe_esc(e.get('status'), 'Reported')})")
             if not d.get("equipment"):
-                st.caption("None extracted.")
+                st.caption("Not Reported.")
+            st.markdown("</div>", unsafe_allow_html=True)
 
-            st.markdown("**⚠️ Delays / Blockers**")
+            st.markdown('<div class="card"><div class="card-title">Delays (Normalized English)</div>', unsafe_allow_html=True)
             for dl in d.get("delays", []):
-                st.markdown(f"- **Cause:** `{safe_esc(dl.get('cause'), 'Needs Conf.')}` | **Duration:** `{safe_esc(dl.get('duration'), 'Needs Conf.')}` | **Activity:** `{safe_esc(dl.get('activity'), 'Needs Conf.')}`", unsafe_allow_html=True)
+                st.markdown(f"- **Cause:** {safe_esc(dl.get('cause'), 'Needs Confirmation')} | **Duration:** `{safe_esc(dl.get('duration'), 'Needs Confirmation')}` | **Activity:** {safe_esc(dl.get('activity'), 'Needs Confirmation')}")
                 if dl.get("evidence_quote"):
                     st.markdown(render_quote_html(dl["evidence_quote"]), unsafe_allow_html=True)
             if not d.get("delays"):
                 st.caption("No delays reported.")
+            st.markdown("</div>", unsafe_allow_html=True)
 
-    # --- Bounded Clarification Loop (Max 3 Rounds!) ---
-    st.markdown("---")
-    round_no = st.session_state["clarification_round"]
-    st.markdown(
-        f"""
-        <div class="glass-card sec-card sec-plan">
-            <div class="sec-title">💬 Bounded Clarification Loop — Round {round_no} / {MAX_CLARIFICATION_ROUNDS}</div>
-            <div style="font-size:0.84rem; color:#52607A;">Agentic guardrail: max 3 targeted clarification rounds to resolve missing or conflicting facts before engineer approval.</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if round_no >= MAX_CLARIFICATION_ROUNDS:
-        st.info("ℹ️ Maximum 3 clarification rounds completed. Please finish any remaining edits manually in **Review & Validate**.")
-    else:
-        qs = generate_clarification_questions(flags, d, st.session_state["selected_language"])
-        if qs:
-            with st.form(f"clarification_form_r{round_no}"):
+    # F03: Bounded Missing-Fact Clarification (max 3 rounds, Required only)
+    req_missing = [f for f in flags if f["required"] and f["type"] in {"Missing", "Unit Mismatch"} and not f["field"].startswith("Header:")]
+    if req_missing:
+        st.markdown(f"#### Clarification Questions (Round {st.session_state['clarification_round']}/{MAX_CLARIFICATION_ROUNDS})")
+        if st.session_state["clarification_round"] < MAX_CLARIFICATION_ROUNDS:
+            with st.form(f"clar_form_{st.session_state['clarification_round']}"):
                 answers: Dict[str, str] = {}
-                for q in qs:
-                    is_ur_q = is_rtl_text(q["question"])
-                    if is_ur_q:
-                        st.markdown(f'<div class="rtl-box" dir="rtl" style="margin-bottom:0.3rem;">❓ {html.escape(q["question"])}</div>', unsafe_allow_html=True)
-                    answers[q["flag_id"]] = st.text_input(
-                        f"❓ {q['question']}" if not is_ur_q else f"Answer for {q['flag_id']} ({q['field']})",
-                        placeholder="Leave blank to keep as 'Needs Confirmation'...",
-                        key=f"clar_ans_{round_no}_{q['flag_id']}",
+                for fl in req_missing[:5]:
+                    answers[fl["id"]] = st.text_input(
+                        f"[Required] {fl['field']}: {fl['message']}",
+                        placeholder="Enter confirmed fact (leave blank if unknown)...",
+                        key=f"clar_in_{fl['id']}_{st.session_state['clarification_round']}",
                     )
-                submitted = st.form_submit_button("✅ Incorporate Answers & Re-Validate", type="primary", width="stretch")
-                if submitted:
-                    changed = apply_clarification_answers(answers, qs)
-                    st.session_state["clarification_round"] = round_no + 1
-                    st.session_state["clarification_history"].append(
-                        {"round": round_no + 1, "questions": qs, "answers": {k: v for k, v in answers.items() if v.strip()}}
-                    )
-                    st.session_state["validation_flags"] = validate_report(
-                        st.session_state["project_meta"], st.session_state["dpr_data"], st.session_state["photos"]
-                    )
-                    st.success(f"Updated {changed} field(s) marked as User-Edited! Re-validated (Round {round_no + 1}/{MAX_CLARIFICATION_ROUNDS}).")
+                if st.form_submit_button("Apply Confirmed Answers", type="primary", width="stretch"):
+                    updated = 0
+                    for fl in req_missing[:5]:
+                        ans = (answers.get(fl["id"]) or "").strip()
+                        if not ans:
+                            continue
+                        idx = fl.get("row_idx", -1)
+                        tk = fl.get("target_kind", "")
+                        if tk == "activity_loc" and 0 <= idx < len(d["activities"]):
+                            d["activities"][idx]["location"] = ans
+                            d["activities"][idx]["provenance"] = "User-Edited"
+                            updated += 1
+                        elif tk == "activity_unit" and 0 <= idx < len(d["activities"]):
+                            d["activities"][idx]["unit"] = normalize_unit_display(ans)
+                            d["activities"][idx]["provenance"] = "User-Edited"
+                            updated += 1
+                        elif tk == "activity_qty" and 0 <= idx < len(d["activities"]):
+                            num = _safe_nonneg_float(re.sub(r"[^0-9.]", "", ans))
+                            if num is not None:
+                                d["activities"][idx]["quantity"] = num
+                                d["activities"][idx]["provenance"] = "User-Edited"
+                                updated += 1
+                        elif tk == "delay_activity" and 0 <= idx < len(d["delays"]):
+                            d["delays"][idx]["activity"] = ans
+                            d["delays"][idx]["provenance"] = "User-Edited"
+                            updated += 1
+                        elif tk == "delay_duration" and 0 <= idx < len(d["delays"]):
+                            d["delays"][idx]["duration"] = normalize_duration_en(ans)
+                            d["delays"][idx]["provenance"] = "User-Edited"
+                            updated += 1
+                        elif tk == "delay_cause" and 0 <= idx < len(d["delays"]):
+                            d["delays"][idx]["cause"] = ans
+                            d["delays"][idx]["provenance"] = "User-Edited"
+                            updated += 1
+                    st.session_state["clarification_round"] += 1
+                    if updated:
+                        invalidate_approval_if_changed("Clarification answers applied.")
+                    st.session_state["validation_flags"] = validate_report(st.session_state["project_meta"], d, st.session_state["photos"])
+                    st.success(f"Applied {updated} confirmed answer(s).")
                     st.rerun()
         else:
-            st.success("✅ No required clarification questions remaining — ready for Review & Approval!")
+            st.info("Maximum 3 clarification rounds reached. Edit any remaining fields directly in Review.")
+
+    nb1, nb2 = st.columns([1.0, 1.4])
+    with nb1:
+        if st.button("← Back: Capture", type="secondary", width="stretch", key="s3_back"):
+            navigate_to("Capture")
+            st.rerun()
+    with nb2:
+        if st.button("Next: Review & Approve →", type="primary", width="stretch", key="s3_next"):
+            navigate_to("Review")
+            st.rerun()
 
 
-def _rows_to_df(rows: List[Dict[str, Any]], cols: List[str], float_cols: Optional[List[str]] = None, int_cols: Optional[List[str]] = None) -> pd.DataFrame:
+def _to_df(rows: List[Dict[str, Any]], cols: List[str], float_cols: Optional[List[str]] = None, int_cols: Optional[List[str]] = None) -> pd.DataFrame:
     float_cols = float_cols or []
     int_cols = int_cols or []
     if not rows:
-        data: Dict[str, Any] = {}
-        for c in cols:
-            if c in float_cols:
-                data[c] = pd.Series(dtype="float64")
-            elif c in int_cols:
-                data[c] = pd.Series(dtype="Int64")
-            else:
-                data[c] = pd.Series(dtype="object")
+        data = {c: pd.Series(dtype="float64" if c in float_cols else ("Int64" if c in int_cols else "object")) for c in cols}
         return pd.DataFrame(data)
-    cleaned = [{c: r.get(c) for c in cols} for r in rows]
-    df = pd.DataFrame(cleaned)
+    df = pd.DataFrame([{c: r.get(c) for c in cols} for r in rows])
     for c in float_cols:
-        if c in df.columns:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
+        df[c] = pd.to_numeric(df[c], errors="coerce")
     for c in int_cols:
-        if c in df.columns:
-            df[c] = pd.to_numeric(df[c], errors="coerce").astype("Int64")
+        df[c] = pd.to_numeric(df[c], errors="coerce").astype("Int64")
     return df
 
 
-def render_step4_review_validate() -> None:
-    """FR-07, FR-13, FR-14, FR-16: Full Editable DPR Form + Manual Photo Mapping + Approval."""
-    st.markdown(
-        '<div class="glass-card sec-card sec-safety">'
-        '<div class="sec-title">✍️ Step 4: Engineer Review, Editable Tables, Photo Mapping & Approval</div>'
-        '<div style="font-size:0.88rem; color:#52607A;">Har field ko edit karein, har photo ko sahi activity se link karein, aur review mukammal honay par Approve karein.</div>'
-        "</div>",
-        unsafe_allow_html=True,
-    )
+def _from_df(df: pd.DataFrame, int_cols: Optional[List[str]] = None, float_cols: Optional[List[str]] = None, is_activity: bool = False) -> List[Dict[str, Any]]:
+    int_cols = int_cols or []
+    float_cols = float_cols or []
+    out: List[Dict[str, Any]] = []
+    for rec in df.to_dict(orient="records"):
+        clean: Dict[str, Any] = {}
+        has_val = False
+        for k, v in rec.items():
+            try:
+                is_na = bool(pd.isna(v))
+            except Exception:
+                is_na = False
+            if v is None or is_na or str(v).strip() in {"", "nan", "None", "<NA>"}:
+                clean[k] = None
+            elif k in int_cols:
+                clean[k] = _safe_nonneg_int(v)
+                if clean[k] is not None:
+                    has_val = True
+            elif k in float_cols:
+                clean[k] = _safe_nonneg_float(v)
+                if clean[k] is not None:
+                    has_val = True
+            else:
+                clean[k] = str(v).strip()
+                if k not in {"provenance", "status", "id"}:
+                    has_val = True
+        if has_val:
+            if not clean.get("provenance"):
+                clean["provenance"] = "User-Edited"
+            if is_activity and not clean.get("id"):
+                clean["id"] = next_activity_id()
+            out.append(clean)
+    return out
+
+
+def _on_photo_link_change(photo_idx: int, widget_key: str) -> None:
+    """B07 & B01 FIX: Update activity_id immediately & invalidate approval on the exact same click."""
+    val = st.session_state.get(widget_key, UNASSIGNED_ID)
+    if 0 <= photo_idx < len(st.session_state["photos"]):
+        st.session_state["photos"][photo_idx]["activity_id"] = val
+        invalidate_approval_if_changed("Photo-to-activity link modified.")
+        st.session_state["validation_flags"] = validate_report(
+            st.session_state["project_meta"],
+            st.session_state["dpr_data"],
+            st.session_state["photos"],
+        )
+
+
+def _on_photo_meta_change(photo_idx: int, field: str, widget_key: str) -> None:
+    if 0 <= photo_idx < len(st.session_state["photos"]):
+        st.session_state["photos"][photo_idx][field] = st.session_state.get(widget_key, "")
+        invalidate_approval_if_changed(f"Photo {field} updated.")
+
+
+def render_screen4_review() -> None:
+    """Screen 4: Editable tables, F04 Conflict Resolution, B07 live photo links, B01/B02 Approval Gate."""
+    st.markdown('<div class="card"><div class="card-title">4. Review, Resolve Flags & Approve</div><div style="font-size:0.86rem;color:#4A5F72;">Any edit after approval automatically resets status to Draft and requires re-approval.</div></div>', unsafe_allow_html=True)
 
     d = st.session_state["dpr_data"]
+    ensure_activity_ids(d.get("activities", []))
+    photos = st.session_state["photos"]
 
-    # Highlight open conflict/missing counts right at top
-    flags = validate_report(st.session_state["project_meta"], d, st.session_state["photos"])
+    # Always compute fresh live metrics right here (B07 fix!)
+    flags = validate_report(st.session_state["project_meta"], d, photos)
     st.session_state["validation_flags"] = flags
-    n_conf = sum(1 for f in flags if f["type"] == "Conflict")
-    n_req = sum(1 for f in flags if f["required"] and f["type"] != "Conflict")
-    c_top1, c_top2, c_top3 = st.columns(3)
-    c_top1.metric("🔴 Conflicts (Preserved Both)", n_conf)
-    c_top2.metric("🟡 Missing Required Flags", n_req)
-    c_top3.metric("📸 Unassigned Photos", sum(1 for p in st.session_state["photos"] if p.get("activity_ref") == "Unassigned Photo Bucket"))
+    conflicts = detect_conflicts(d)
+    header_errs = validate_header_fields(st.session_state["project_meta"])
+    unassigned_live = sum(1 for p in photos if (p.get("activity_id") or UNASSIGNED_ID) == UNASSIGNED_ID)
+    req_missing = [f for f in flags if f["required"] and f["type"] != "Conflict" and not f["field"].startswith("Header:")]
 
-    # --- 1. Editable Work Progress ---
-    st.markdown('<div class="sec-title" style="color:#FF6B35;">🏗️ Work Progress (Add / Edit / Delete Rows)</div>', unsafe_allow_html=True)
-    act_cols = ["activity", "location", "quantity", "unit", "status", "remarks", "evidence_quote", "provenance"]
-    act_df = _rows_to_df(d.get("activities", []), act_cols, float_cols=["quantity"])
-    edited_act = st.data_editor(
-        act_df,
-        num_rows="dynamic",
-        width="stretch",
-        key="ed_activities",
-        column_config={
-            "activity": st.column_config.TextColumn("Activity Description"),
-            "location": st.column_config.TextColumn("Work Location"),
-            "quantity": st.column_config.NumberColumn("Quantity", format="%.2f"),
-            "unit": st.column_config.TextColumn("Unit"),
-            "status": st.column_config.SelectboxColumn("Status", options=["Completed", "In Progress", "Delayed", "Not Started", "Needs Confirmation"]),
-            "remarks": st.column_config.TextColumn("Remarks"),
-            "evidence_quote": st.column_config.TextColumn("Evidence Quote"),
-            "provenance": st.column_config.SelectboxColumn("Source / Provenance", options=PROVENANCE_OPTIONS, default="User-Edited"),
-        },
-    )
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Header Errors", len(header_errs))
+    m2.metric("Unresolved Conflicts", len(conflicts))
+    m3.metric("Missing Required", len(req_missing))
+    m4.metric("Unassigned Photos", unassigned_live)
 
-    # --- 2. Editable Manpower ---
-    st.markdown('<div class="sec-title" style="color:#004E89; margin-top:0.8rem;">👷 Manpower</div>', unsafe_allow_html=True)
-    mp_cols = ["trade", "headcount", "shift", "evidence_quote", "provenance"]
-    edited_mp = st.data_editor(
-        _rows_to_df(d.get("manpower", []), mp_cols, int_cols=["headcount"]),
-        num_rows="dynamic",
-        width="stretch",
-        key="ed_manpower",
-        column_config={
-            "trade": st.column_config.TextColumn("Trade / Category"),
-            "headcount": st.column_config.NumberColumn("Headcount", step=1, format="%d"),
-            "shift": st.column_config.TextColumn("Shift (if stated)"),
-            "evidence_quote": st.column_config.TextColumn("Evidence Quote"),
-            "provenance": st.column_config.SelectboxColumn("Provenance", options=PROVENANCE_OPTIONS, default="User-Edited"),
-        },
-    )
+    # B02 inline reminder if header incomplete
+    if header_errs:
+        st.error(f"Required project header missing: {', '.join(header_errs.values())} — complete Step 1 before approving.")
 
-    # --- 3. Editable Equipment ---
-    st.markdown('<div class="sec-title" style="color:#7B2CBF; margin-top:0.8rem;">🚜 Equipment</div>', unsafe_allow_html=True)
-    eq_cols = ["type", "count", "hours", "status", "evidence_quote", "provenance"]
-    edited_eq = st.data_editor(
-        _rows_to_df(d.get("equipment", []), eq_cols, int_cols=["count"]),
-        num_rows="dynamic",
-        width="stretch",
-        key="ed_equipment",
-        column_config={
-            "type": st.column_config.TextColumn("Equipment Type"),
-            "count": st.column_config.NumberColumn("Count", step=1, format="%d"),
-            "hours": st.column_config.TextColumn("Operating Hours"),
-            "status": st.column_config.TextColumn("Status"),
-            "evidence_quote": st.column_config.TextColumn("Evidence Quote"),
-            "provenance": st.column_config.SelectboxColumn("Provenance", options=PROVENANCE_OPTIONS, default="User-Edited"),
-        },
-    )
-
-    # --- 4. Editable Materials ---
-    st.markdown('<div class="sec-title" style="color:#00897B; margin-top:0.8rem;">📦 Materials (Only if explicitly stated)</div>', unsafe_allow_html=True)
-    mat_cols = ["material", "quantity", "unit", "evidence_quote", "provenance"]
-    edited_mat = st.data_editor(
-        _rows_to_df(d.get("materials", []), mat_cols, float_cols=["quantity"]),
-        num_rows="dynamic",
-        width="stretch",
-        key="ed_materials",
-        column_config={
-            "material": st.column_config.TextColumn("Material Type"),
-            "quantity": st.column_config.NumberColumn("Quantity", format="%.2f"),
-            "unit": st.column_config.TextColumn("Unit"),
-            "evidence_quote": st.column_config.TextColumn("Evidence Quote"),
-            "provenance": st.column_config.SelectboxColumn("Provenance", options=PROVENANCE_OPTIONS, default="User-Edited"),
-        },
-    )
-
-    # --- 5. Editable Delays / Blockers ---
-    st.markdown('<div class="sec-title" style="color:#D32F2F; margin-top:0.8rem;">⚠️ Delays / Blockers</div>', unsafe_allow_html=True)
-    dl_cols = ["activity", "duration", "cause", "action", "follow_up", "evidence_quote", "provenance"]
-    edited_dl = st.data_editor(
-        _rows_to_df(d.get("delays", []), dl_cols),
-        num_rows="dynamic",
-        width="stretch",
-        key="ed_delays",
-        column_config={
-            "activity": st.column_config.TextColumn("Affected Activity"),
-            "duration": st.column_config.TextColumn("Duration"),
-            "cause": st.column_config.TextColumn("Stated Cause"),
-            "action": st.column_config.TextColumn("Action Taken"),
-            "follow_up": st.column_config.TextColumn("Follow-up"),
-            "evidence_quote": st.column_config.TextColumn("Evidence Quote"),
-            "provenance": st.column_config.SelectboxColumn("Provenance", options=PROVENANCE_OPTIONS, default="User-Edited"),
-        },
-    )
-
-    # --- 6. Editable Quality / Safety / Issues ---
-    st.markdown('<div class="sec-title" style="color:#00C853; margin-top:0.8rem;">🛡️ Quality / Safety / Other Issues (No Certification)</div>', unsafe_allow_html=True)
-    is_cols = ["observation", "location", "duration", "action", "follow_up", "responsible", "evidence_quote", "provenance"]
-    edited_is = st.data_editor(
-        _rows_to_df(d.get("issues", []), is_cols),
-        num_rows="dynamic",
-        width="stretch",
-        key="ed_issues",
-        column_config={
-            "observation": st.column_config.TextColumn("Observation"),
-            "location": st.column_config.TextColumn("Location"),
-            "duration": st.column_config.TextColumn("Duration"),
-            "action": st.column_config.TextColumn("Action Taken"),
-            "follow_up": st.column_config.TextColumn("Follow-up"),
-            "responsible": st.column_config.TextColumn("Responsible Person"),
-            "evidence_quote": st.column_config.TextColumn("Evidence Quote"),
-            "provenance": st.column_config.SelectboxColumn("Provenance", options=PROVENANCE_OPTIONS, default="User-Edited"),
-        },
-    )
-
-    # --- 7. Editable Next-Day Plan ---
-    st.markdown('<div class="sec-title" style="color:#3F51B5; margin-top:0.8rem;">📅 Next-Day Plan</div>', unsafe_allow_html=True)
-    ns_cols = ["planned_activity", "dependency", "evidence_quote", "provenance"]
-    edited_ns = st.data_editor(
-        _rows_to_df(d.get("next_steps", []), ns_cols),
-        num_rows="dynamic",
-        width="stretch",
-        key="ed_next_steps",
-        column_config={
-            "planned_activity": st.column_config.TextColumn("Planned Activity"),
-            "dependency": st.column_config.TextColumn("Dependencies"),
-            "evidence_quote": st.column_config.TextColumn("Evidence Quote"),
-            "provenance": st.column_config.SelectboxColumn("Provenance", options=PROVENANCE_OPTIONS, default="User-Edited"),
-        },
-    )
-
-    def df_to_clean_records(
-        df: pd.DataFrame,
-        numeric_int_cols: Optional[List[str]] = None,
-        numeric_float_cols: Optional[List[str]] = None,
-    ) -> List[Dict[str, Any]]:
-        numeric_int_cols = numeric_int_cols or []
-        numeric_float_cols = numeric_float_cols or []
-        out: List[Dict[str, Any]] = []
-        for rec in df.to_dict(orient="records"):
-            cleaned: Dict[str, Any] = {}
-            has_content = False
-            for k, v in rec.items():
-                is_na = False
-                try:
-                    is_na = bool(pd.isna(v))
-                except Exception:
-                    is_na = False
-                if v is None or is_na or str(v).strip() in {"", "nan", "None", "<NA>"}:
-                    cleaned[k] = None
-                elif k in numeric_int_cols:
-                    cleaned[k] = _safe_int(v)
-                    if cleaned[k] is not None:
-                        has_content = True
-                elif k in numeric_float_cols:
-                    cleaned[k] = _safe_float(v)
-                    if cleaned[k] is not None:
-                        has_content = True
+    # F04: Explicit Side-by-Side Conflict Resolution Panel (blocks Approval until resolved!)
+    if conflicts:
+        st.markdown("#### Resolve Conflicting Values (Required Before Approval)")
+        for cf in conflicts:
+            st.markdown(f'<div class="flag-box flag-error"><b>{html.escape(cf["label"])}</b> — Both values preserved: <b>{html.escape("  vs  ".join(cf["values"]))}</b></div>', unsafe_allow_html=True)
+            for qt in cf["quotes"]:
+                st.markdown(render_quote_html(qt), unsafe_allow_html=True)
+            choice_opts = cf["values"] + ["Enter custom verified value"]
+            sel_c = st.radio(f"Select verified value for {cf['label']}", choice_opts, horizontal=True, key=f"conf_sel_{cf['id']}")
+            custom_c = ""
+            if sel_c == "Enter custom verified value":
+                custom_c = st.text_input(f"Verified value for {cf['label']}", key=f"conf_cust_{cf['id']}")
+            if st.button(f"Confirm Resolution — {cf['label']}", key=f"conf_btn_{cf['id']}", type="primary"):
+                final_val = custom_c.strip() if sel_c == "Enter custom verified value" else sel_c
+                if not final_val:
+                    st.warning("Enter a valid verified value.")
                 else:
-                    cleaned[k] = str(v).strip()
-                    if k not in {"provenance", "status"}:
-                        has_content = True
-            if has_content:
-                if not cleaned.get("provenance"):
-                    cleaned["provenance"] = "User-Edited"
-                out.append(cleaned)
-        return out
+                    if cf["kind"] == "activity":
+                        m = re.search(r"(\d+(?:\.\d+)?)\s*([a-zA-Z³²]+)?", final_val)
+                        if m:
+                            keep_idx = cf["indices"][0]
+                            keep = d["activities"][keep_idx]
+                            prev = " vs ".join(cf["values"])
+                            keep["quantity"] = float(m.group(1))
+                            if m.group(2):
+                                keep["unit"] = normalize_unit_display(m.group(2))
+                            keep["remarks"] = f"Resolved conflict ({prev}) -> engineer confirmed {final_val}"
+                            keep["provenance"] = "User-Edited"
+                            drop_set = set(cf["indices"][1:])
+                            d["activities"] = [a for i, a in enumerate(d["activities"]) if i not in drop_set]
+                            invalidate_approval_if_changed("Conflict resolved.")
+                            st.success(f"Resolved {cf['label']} to {final_val}.")
+                            st.rerun()
+                    elif cf["kind"] == "manpower":
+                        m = re.search(r"(\d+)", final_val)
+                        if m:
+                            keep_idx = cf["indices"][0]
+                            keep = d["manpower"][keep_idx]
+                            keep["headcount"] = int(m.group(1))
+                            keep["provenance"] = "User-Edited"
+                            drop_set = set(cf["indices"][1:])
+                            d["manpower"] = [mp for i, mp in enumerate(d["manpower"]) if i not in drop_set]
+                            invalidate_approval_if_changed("Manpower conflict resolved.")
+                            st.success(f"Resolved {cf['label']} to {final_val}.")
+                            st.rerun()
 
-    if st.button("💾 Save Table Edits & Re-Validate", type="secondary", width="stretch", key="btn_save_edits"):
-        st.session_state["dpr_data"]["activities"] = df_to_clean_records(edited_act, numeric_float_cols=["quantity"])
-        st.session_state["dpr_data"]["manpower"] = df_to_clean_records(edited_mp, numeric_int_cols=["headcount"])
-        st.session_state["dpr_data"]["equipment"] = df_to_clean_records(edited_eq, numeric_int_cols=["count"])
-        st.session_state["dpr_data"]["materials"] = df_to_clean_records(edited_mat, numeric_float_cols=["quantity"])
-        st.session_state["dpr_data"]["delays"] = df_to_clean_records(edited_dl)
-        st.session_state["dpr_data"]["issues"] = df_to_clean_records(edited_is)
-        st.session_state["dpr_data"]["next_steps"] = df_to_clean_records(edited_ns)
-        st.session_state["validation_flags"] = validate_report(
-            st.session_state["project_meta"], st.session_state["dpr_data"], st.session_state["photos"]
-        )
-        st.toast("All edits saved & re-validated!", icon="💾")
+    # Editable Compact Tables
+    st.markdown("#### Work Progress")
+    act_cols = ["id", "activity", "location", "quantity", "unit", "status", "remarks", "planned_quantity", "evidence_quote", "provenance"]
+    ed_act = st.data_editor(
+        _to_df(d.get("activities", []), act_cols, float_cols=["quantity", "planned_quantity"]),
+        num_rows="dynamic", width="stretch", key="tbl_act",
+        column_config={
+            "id": st.column_config.TextColumn("ID", disabled=True),
+            "activity": st.column_config.TextColumn("Activity"),
+            "location": st.column_config.TextColumn("Location"),
+            "quantity": st.column_config.NumberColumn("Executed Qty", min_value=0.0, format="%.2f"),
+            "unit": st.column_config.TextColumn("Unit"),
+            "status": st.column_config.SelectboxColumn("Status", options=STATUS_OPTIONS),
+            "remarks": st.column_config.TextColumn("Remarks"),
+            "planned_quantity": st.column_config.NumberColumn("Planned Qty (Opt)", min_value=0.0, format="%.2f"),
+            "evidence_quote": st.column_config.TextColumn("Source Quote"),
+            "provenance": st.column_config.SelectboxColumn("Source", options=PROVENANCE_OPTIONS),
+        },
+    )
+
+    st.markdown("#### Manpower")
+    ed_mp = st.data_editor(
+        _to_df(d.get("manpower", []), ["trade", "headcount", "shift", "evidence_quote", "provenance"], int_cols=["headcount"]),
+        num_rows="dynamic", width="stretch", key="tbl_mp",
+        column_config={
+            "trade": st.column_config.TextColumn("Trade"),
+            "headcount": st.column_config.NumberColumn("Headcount", min_value=0, step=1, format="%d"),
+            "shift": st.column_config.TextColumn("Shift"),
+            "evidence_quote": st.column_config.TextColumn("Source Quote"),
+            "provenance": st.column_config.SelectboxColumn("Source", options=PROVENANCE_OPTIONS),
+        },
+    )
+
+    st.markdown("#### Equipment")
+    ed_eq = st.data_editor(
+        _to_df(d.get("equipment", []), ["type", "count", "hours", "status", "evidence_quote", "provenance"], int_cols=["count"]),
+        num_rows="dynamic", width="stretch", key="tbl_eq",
+        column_config={
+            "type": st.column_config.TextColumn("Equipment"),
+            "count": st.column_config.NumberColumn("Count", min_value=0, step=1, format="%d"),
+            "hours": st.column_config.TextColumn("Hours"),
+            "status": st.column_config.TextColumn("Status"),
+            "evidence_quote": st.column_config.TextColumn("Source Quote"),
+            "provenance": st.column_config.SelectboxColumn("Source", options=PROVENANCE_OPTIONS),
+        },
+    )
+
+    with st.expander("Materials, Delays, Issues & Next-Day Plan", expanded=True):
+        st.markdown("**Materials (Only if explicitly stated)**")
+        ed_mat = st.data_editor(_to_df(d.get("materials", []), ["material", "quantity", "unit", "evidence_quote", "provenance"], float_cols=["quantity"]), num_rows="dynamic", width="stretch", key="tbl_mat")
+        st.markdown("**Delays / Blockers**")
+        ed_dl = st.data_editor(_to_df(d.get("delays", []), ["activity", "duration", "cause", "action", "follow_up", "evidence_quote", "provenance"]), num_rows="dynamic", width="stretch", key="tbl_dl")
+        st.markdown("**Quality / Safety / Other Issues (No Certification)**")
+        ed_is = st.data_editor(_to_df(d.get("issues", []), ["observation", "location", "duration", "action", "follow_up", "responsible", "evidence_quote", "provenance"]), num_rows="dynamic", width="stretch", key="tbl_is")
+        st.markdown("**Next-Day Plan**")
+        ed_ns = st.data_editor(_to_df(d.get("next_steps", []), ["planned_activity", "dependency", "evidence_quote", "provenance"]), num_rows="dynamic", width="stretch", key="tbl_ns")
+
+    if st.button("Save All Table Edits & Re-validate", type="secondary", width="stretch", key="btn_save_tbls"):
+        new_data = {
+            "activities": _from_df(ed_act, float_cols=["quantity", "planned_quantity"], is_activity=True),
+            "manpower": _from_df(ed_mp, int_cols=["headcount"]),
+            "equipment": _from_df(ed_eq, int_cols=["count"]),
+            "materials": _from_df(ed_mat, float_cols=["quantity"]),
+            "delays": _from_df(ed_dl),
+            "issues": _from_df(ed_is),
+            "next_steps": _from_df(ed_ns),
+            "llm_conflicts": [],
+            "llm_missing_fields": [],
+        }
+        new_data = normalize_extracted_display_values(new_data)
+        st.session_state["dpr_data"] = new_data
+        invalidate_approval_if_changed("Table edits saved.")
+        st.session_state["validation_flags"] = validate_report(st.session_state["project_meta"], new_data, st.session_state["photos"])
+        st.toast("Edits saved & validated.", icon="✅")
         st.rerun()
 
-    # --- FR-07: Manual Photo-to-Activity Mapping ---
+    # B07 + F02: Live Photo Linking using STABLE activity IDs + non-binding suggestion
     st.markdown("---")
-    st.markdown('<div class="sec-title" style="color:#E91E63;">📸 Photo-to-Activity Association (User Confirmation Required)</div>', unsafe_allow_html=True)
-    if st.session_state["photos"]:
-        opts = get_activity_dropdown_options()
-        for idx, p in enumerate(st.session_state["photos"]):
-            with st.container():
+    st.markdown(f"#### Photo Links ({len(photos) - unassigned_live} linked • {unassigned_live} unassigned)")
+    if photos:
+        id_options = [UNASSIGNED_ID] + [a["id"] for a in d.get("activities", []) if a.get("id")]
+        label_map = {UNASSIGNED_ID: "Unassigned Photo Bucket"}
+        for a in d.get("activities", []):
+            if a.get("id"):
+                label_map[a["id"]] = format_activity_label(a)
+
+        for idx, p in enumerate(photos):
+            with st.container(border=True):
                 pc1, pc2 = st.columns([1.0, 2.2])
                 with pc1:
                     st.image(p["bytes"], caption=f"{p['id']} • {p['filename']}", width="stretch")
                 with pc2:
-                    cur = p.get("activity_ref") or "Unassigned Photo Bucket"
-                    photo_opts = opts if cur in opts else opts + [cur]
-                    p["activity_ref"] = st.selectbox(
-                        f"Assign {p['id']} to Activity",
-                        options=photo_opts,
-                        index=photo_opts.index(cur),
-                        help="Har photo ko manually activity se link karein — Unassigned bucket safe default hai.",
-                        key=f"map_photo_{idx}_{p['id']}",
+                    cur_aid = p.get("activity_id") or UNASSIGNED_ID
+                    if cur_aid not in id_options:
+                        cur_aid = UNASSIGNED_ID
+                        p["activity_id"] = UNASSIGNED_ID
+                    wk_sel = f"ph_link_{p['id']}_{idx}"
+                    st.selectbox(
+                        f"Link {p['id']} to Activity",
+                        options=id_options,
+                        index=id_options.index(cur_aid),
+                        format_func=lambda aid: label_map.get(aid, aid),
+                        key=wk_sel,
+                        on_change=_on_photo_link_change,
+                        args=(idx, wk_sel),
                     )
-                    p["caption"] = st.text_input(
-                        f"Caption for {p['id']}",
-                        value=p.get("caption", ""),
-                        placeholder="Describe what this photo shows...",
-                        key=f"cap_photo_{idx}_{p['id']}",
-                    )
-                    p["capture_date"] = st.text_input(
-                        f"Capture Date for {p['id']}",
-                        value=p.get("capture_date", ""),
-                        key=f"date_photo_{idx}_{p['id']}",
-                    )
+                    # F02: Optional non-binding AI/keyword suggestion (never auto-assigns!)
+                    if cur_aid == UNASSIGNED_ID:
+                        sugg = suggest_activity_for_photo(p, d.get("activities", []))
+                        if sugg:
+                            if st.button(f"Suggested match: {sugg['label']} (Click to confirm)", key=f"ph_sugg_{p['id']}_{idx}", width="stretch"):
+                                p["activity_id"] = sugg["id"]
+                                invalidate_approval_if_changed("Photo link confirmed from suggestion.")
+                                st.rerun()
+                    wk_cap = f"ph_cap_{p['id']}_{idx}"
+                    st.text_input("Caption", value=p.get("caption", ""), key=wk_cap, on_change=_on_photo_meta_change, args=(idx, "caption", wk_cap))
+                    wk_dt = f"ph_dt_{p['id']}_{idx}"
+                    st.text_input("Capture Date", value=p.get("capture_date", ""), key=wk_dt, on_change=_on_photo_meta_change, args=(idx, "capture_date", wk_dt))
     else:
-        st.info("No photos attached yet. Go to **Capture** step to add site photos.")
+        st.caption("No photos attached. Add photos in Capture.")
 
-    # --- FR-14: Human Sign-off & Approval ---
+    # Approval Gate (B01 + B02 + F04)
     st.markdown("---")
-    st.markdown('<div class="sec-title" style="color:#2E7D32;">✅ Review & Approval Control (Human-in-the-Loop)</div>', unsafe_allow_html=True)
-    st.session_state["reviewer_comments"] = st.text_area(
-        "Reviewer Comments / Notes (Optional)",
+    st.markdown("#### Engineer Sign-off & Approval")
+    wk_rev = "rev_comments_input"
+    st.text_area(
+        "Reviewer Notes (Optional)",
         value=st.session_state.get("reviewer_comments", ""),
-        placeholder="e.g., Quantities verified with batching plant delivery ticket.",
-        key="inp_rev_comments",
-    )
-    confirm_chk = st.checkbox(
-        "I confirm that I am reviewing these site facts as the responsible engineer and understand AI does NOT certify structural safety, quality, or contractual compliance.",
-        value=st.session_state["approval_status"] == "Approved",
-        key="chk_eng_confirm",
+        placeholder="e.g., Quantities checked against batching plant ticket.",
+        key=wk_rev,
+        on_change=lambda: (
+            st.session_state.update({"reviewer_comments": st.session_state.get(wk_rev, "")}),
+            invalidate_approval_if_changed("Reviewer notes updated."),
+        ),
     )
 
-    ap1, ap2, ap3 = st.columns(3)
-    with ap1:
-        if st.button("👁 Mark as Reviewed", width="stretch", key="btn_mark_reviewed"):
-            st.session_state["approval_status"] = "Reviewed"
-            st.session_state["approval_timestamp"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            save_current_snapshot()
-            st.toast("Status updated to Reviewed!", icon="👁")
+    st.session_state["confirm_eng_ack"] = st.checkbox(
+        "I confirm as the responsible engineer that I have reviewed these site facts and understand AI does NOT certify structural safety, quality, or contractual compliance.",
+        value=bool(st.session_state.get("confirm_eng_ack", False)),
+        key="chk_approve_ack",
+    )
+
+    can_approve = (not header_errs) and (not conflicts) and bool(st.session_state["confirm_eng_ack"])
+    if not can_approve:
+        blockers = []
+        if header_errs:
+            blockers.append("missing required Project Details")
+        if conflicts:
+            blockers.append(f"{len(conflicts)} unresolved conflict(s)")
+        if not st.session_state["confirm_eng_ack"]:
+            blockers.append("engineer confirmation checkbox")
+        st.caption(f"Approval blocked until resolved: {', '.join(blockers)}.")
+
+    ab1, ab2 = st.columns([1.0, 1.5])
+    with ab1:
+        if st.button("← Back: AI Draft", type="secondary", width="stretch", key="s4_back"):
+            navigate_to("AI Draft")
             st.rerun()
-    with ap2:
-        if st.button("✅ Approve DPR & Generate", type="primary", width="stretch", key="btn_approve_dpr"):
-            if not confirm_chk:
-                st.warning("Please check the engineer accountability confirmation box above before approving.")
+    with ab2:
+        if st.button("Approve DPR & Open PDF Preview →", type="primary", width="stretch", key="s4_approve"):
+            if header_errs:
+                st.session_state["show_header_errors"] = True
+                st.error("Cannot approve: complete required Project Details first.")
+            elif conflicts:
+                st.error("Cannot approve: resolve all conflicting values above first.")
+            elif not st.session_state["confirm_eng_ack"]:
+                st.error("Cannot approve: check the engineer accountability confirmation box.")
             else:
                 st.session_state["approval_status"] = "Approved"
                 st.session_state["approval_timestamp"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                st.session_state["approved_fingerprint"] = compute_dpr_fingerprint()
+                st.session_state["approval_reset_notice"] = ""
                 st.session_state["just_approved"] = True
-                save_current_snapshot()
-                st.session_state["nav_page"] = "DPR Preview & Export"
+                save_report_to_history()
+                navigate_to("PDF Preview")
                 st.rerun()
-    with ap3:
-        if st.button("⚠️ Flag Needs Clarification", width="stretch", key="btn_mark_clar"):
-            st.session_state["approval_status"] = "Needs Clarification"
-            st.session_state["approval_timestamp"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            st.rerun()
 
 
-def _html_table(headers: List[str], rows: List[List[str]]) -> str:
+def _tbl_html(headers: List[str], rows: List[List[str]]) -> str:
     ths = "".join(f"<th>{html.escape(h)}</th>" for h in headers)
-    trs = []
-    for r in rows:
-        tds = "".join(f"<td>{cell}</td>" for cell in r)
-        trs.append(f"<tr>{tds}</tr>")
-    return f'<div class="dpr-table-wrap"><table class="dpr-table"><thead><tr>{ths}</tr></thead><tbody>{"".join(trs)}</tbody></table></div>'
+    trs = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
+    return f'<div class="tbl-wrap"><table class="dpr-tbl"><thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table></div>'
 
 
-def render_step5_preview_export() -> None:
-    """FR-13, FR-14, FR-15, FR-21: Complete 12-Section DPR Preview + PDF/JSON/CSV Export."""
-    if st.session_state.get("just_approved"):
+def render_screen5_pdf_preview() -> None:
+    """Screen 5: Enforce B01 approval lock on Final PDF; allow clearly watermarked DRAFT PDF."""
+    invalidate_approval_if_changed("Content modified after approval.")
+    approved_now = is_currently_approved()
+
+    if st.session_state.get("just_approved") and approved_now:
         st.balloons()
-        show_lottie("success", height=110, fallback_emoji="🎉", caption="DPR Approved! Timestamp recorded.")
+        st.success(f"DPR Approved at {st.session_state['approval_timestamp']} (Rev {st.session_state['revision_no']}). Ready for final PDF export.")
         st.session_state["just_approved"] = False
 
     meta = st.session_state["project_meta"]
@@ -4017,262 +3388,112 @@ def render_step5_preview_export() -> None:
     flags = validate_report(meta, d, photos)
     st.session_state["validation_flags"] = flags
 
-    # Top Export Toolbar
-    st.markdown(
-        f"""
-        <div class="glass-card sec-card sec-header" style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.6rem;">
-            <div>
-                <div class="sec-title">📄 Step 5: Final DPR Preview & Export</div>
-                <div style="font-size:0.84rem; color:#52607A;">All 12 PRD sections • Original quotes preserved • Export PDF, JSON, or CSV</div>
-            </div>
-            <div>{status_badge_html(st.session_state['approval_status'])}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    if not approved_now:
+        st.markdown('<div class="flag-box flag-warning"><b>DRAFT MODE — NOT APPROVED.</b> Final Approved PDF export is locked until the responsible engineer reviews and approves this revision. You may download a clearly watermarked Draft PDF for review.</div>', unsafe_allow_html=True)
 
-    pdf_bytes, pdf_err, rtl_used = generate_pdf(meta, d, photos, flags)
-    json_str = build_dpr_json()
-    csv_str = build_dpr_csv()
-    base_fname = re.sub(r"[^A-Za-z0-9_-]+", "_", meta.get("report_no") or "DPR")
+    pdf_bytes, pdf_err, rtl_used = generate_pdf(meta, d, photos, flags, is_final_approved=approved_now)
+    base_name = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{meta.get('report_no') or 'DPR'}_Rev{st.session_state.get('revision_no', 1)}")
 
-    ex1, ex2, ex3, ex4 = st.columns([1.2, 1.0, 1.0, 0.9])
-    with ex1:
+    c1, c2, c3, c4 = st.columns([1.4, 1.0, 1.0, 0.9])
+    with c1:
         if pdf_bytes:
-            st.download_button(
-                "📥 Download PDF DPR",
-                data=pdf_bytes,
-                file_name=f"{base_fname}.pdf",
-                mime="application/pdf",
-                width="stretch",
-                key="dl_pdf",
-            )
-            if rtl_used:
-                st.caption("✅ Unicode + RTL HarfBuzz shaping enabled in PDF.")
+            if approved_now:
+                st.download_button("Download Final Approved PDF", data=pdf_bytes, file_name=f"{base_name}_APPROVED.pdf", mime="application/pdf", type="primary", width="stretch", key="dl_final_pdf")
             else:
-                st.caption("ℹ️ English PDF active (Arabic quotes preserved in app view below).")
+                st.button("Final Approved PDF Locked (Approve First)", disabled=True, width="stretch", key="btn_locked_pdf")
+                st.download_button("Download DRAFT Watermarked PDF", data=pdf_bytes, file_name=f"{base_name}_DRAFT.pdf", mime="application/pdf", width="stretch", key="dl_draft_pdf")
+            if not rtl_used:
+                st.caption("PDF renders English fields; original-script quotes stay preserved in app view.")
         else:
-            st.error(f"❌ {pdf_err}")
-            if st.button("🔄 Retry PDF Export", key="btn_retry_pdf", width="stretch"):
+            st.error(pdf_err or "PDF could not be generated. Try downloading again.")
+            if st.button("Retry PDF Export", key="retry_pdf_btn", width="stretch"):
                 st.rerun()
-    with ex2:
-        st.download_button(
-            "📦 Download JSON",
-            data=json_str.encode("utf-8"),
-            file_name=f"{base_fname}.json",
-            mime="application/json",
-            width="stretch",
-            key="dl_json",
-        )
-    with ex3:
-        st.download_button(
-            "📊 Download CSV",
-            data=csv_str.encode("utf-8"),
-            file_name=f"{base_fname}.csv",
-            mime="text/csv",
-            width="stretch",
-            key="dl_csv",
-        )
-    with ex4:
-        if st.button("✏️ Back to Edit", width="stretch", key="btn_back_edit"):
-            st.session_state["nav_page"] = "Review & Validate"
+    with c2:
+        st.download_button("Download JSON", data=build_dpr_json().encode("utf-8"), file_name=f"{base_name}.json", mime="application/json", width="stretch", key="dl_json")
+    with c3:
+        st.download_button("Download CSV", data=build_dpr_csv().encode("utf-8"), file_name=f"{base_name}.csv", mime="text/csv", width="stretch", key="dl_csv")
+    with c4:
+        if st.button("← Edit in Review", type="secondary", width="stretch", key="s5_edit"):
+            navigate_to("Review")
             st.rerun()
 
-    # --- SECTION 1: HEADER ---
+    # Structured Preview
     st.markdown(
-        f"""
-        <div class="glass-card sec-card sec-header">
-            <div class="sec-title">1. 📋 Header</div>
-            {_html_table(
-                ["Field", "Value", "Field", "Value"],
-                [
-                    ["<b>Project Name</b>", safe_esc(meta.get("project_name")), "<b>Report No</b>", safe_esc(meta.get("report_no"))],
-                    ["<b>Site / Location</b>", safe_esc(meta.get("site_location")), "<b>Report Date</b>", safe_esc(meta.get("report_date"))],
-                    ["<b>Prepared By</b>", safe_esc(meta.get("prepared_by")), "<b>Reviewed By</b>", safe_esc(meta.get("reviewed_by"))],
-                    ["<b>Status</b>", status_badge_html(st.session_state["approval_status"]), "<b>Language Input</b>", safe_esc(st.session_state["detected_language"])],
-                ]
-            )}
-        </div>
-        """,
+        '<div class="card"><div class="card-title">1. Header & Status</div>'
+        + _tbl_html(
+            ["Field", "Value", "Field", "Value"],
+            [
+                ["<b>Project</b>", safe_esc(meta.get("project_name")), "<b>Report ID</b>", f"{safe_esc(meta.get('report_no'))} (Rev {st.session_state.get('revision_no', 1)})"],
+                ["<b>Location</b>", safe_esc(meta.get("site_location")), "<b>Date</b>", safe_esc(meta.get("report_date"))],
+                ["<b>Prepared By</b>", safe_esc(meta.get("prepared_by")), "<b>Reviewed By</b>", safe_esc(meta.get("reviewed_by"))],
+                ["<b>Status</b>", status_badge_html("Approved" if approved_now else "Draft"), "<b>Approved At</b>", safe_esc(st.session_state.get("approval_timestamp") if approved_now else "", "Pending Approval")],
+            ],
+        )
+        + f'<div style="margin-top:0.5rem;font-size:0.86rem;"><b>Weather:</b> {safe_esc(meta.get("weather"))}</div></div>',
         unsafe_allow_html=True,
     )
 
-    # --- SECTION 2: WEATHER ---
+    acts = d.get("activities", [])
     st.markdown(
-        f"""
-        <div class="glass-card sec-card sec-weather">
-            <div class="sec-title">2. 🌦️ Weather / Site Conditions</div>
-            <div>{safe_esc(meta.get('weather'), 'Not Reported (only displayed when explicitly provided)')}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # --- SECTION 3: MANPOWER ---
-    mp_rows = [
-        [safe_esc(m.get("trade"), "Needs Confirmation"), safe_esc(m.get("headcount"), "Needs Confirmation"), safe_esc(m.get("shift")), provenance_badge_html(m.get("provenance", "")), render_quote_html(m.get("evidence_quote"))]
-        for m in d.get("manpower", [])
-    ]
-    st.markdown(
-        f'<div class="glass-card sec-card sec-manpower"><div class="sec-title">3. 👷 Manpower</div>'
-        + (_html_table(["Trade / Category", "Headcount", "Shift", "Provenance", "Original Quote"], mp_rows) if mp_rows else "<i>Not Reported</i>")
+        '<div class="card"><div class="card-title">2. Work Progress</div>'
+        + (_tbl_html(
+            ["ID", "Activity", "Location", "Qty", "Unit", "Status", "Remarks", "Source Quote"],
+            [[safe_esc(a.get("id")), safe_esc(a.get("activity"), "Needs Confirmation"), safe_esc(a.get("location"), "Needs Confirmation"), f"{a['quantity']:g}" if a.get("quantity") is not None else "Needs Conf.", safe_esc(a.get("unit"), "—"), safe_esc(a.get("status")), safe_esc(a.get("remarks"), "—"), render_quote_html(a.get("evidence_quote"))] for a in acts],
+        ) if acts else "<i>Not Reported</i>")
         + "</div>",
         unsafe_allow_html=True,
     )
 
-    # --- SECTION 4: EQUIPMENT ---
-    eq_rows = [
-        [safe_esc(e.get("type"), "Needs Confirmation"), safe_esc(e.get("count")), safe_esc(e.get("hours")), safe_esc(e.get("status")), provenance_badge_html(e.get("provenance", "")), render_quote_html(e.get("evidence_quote"))]
-        for e in d.get("equipment", [])
-    ]
+    mps = d.get("manpower", [])
+    eqs = d.get("equipment", [])
     st.markdown(
-        f'<div class="glass-card sec-card sec-equipment"><div class="sec-title">4. 🚜 Equipment</div>'
-        + (_html_table(["Type", "Count", "Operating Hours", "Status", "Provenance", "Original Quote"], eq_rows) if eq_rows else "<i>Not Reported</i>")
+        '<div class="card"><div class="card-title">3. Manpower & Equipment</div>'
+        + (_tbl_html(["Trade", "Headcount", "Shift", "Source"], [[safe_esc(m.get("trade")), safe_esc(m.get("headcount"), "Needs Conf."), safe_esc(m.get("shift")), safe_esc(m.get("provenance"))] for m in mps]) if mps else "<i>Manpower: Not Reported</i>")
+        + "<br>"
+        + (_tbl_html(["Equipment", "Count", "Hours / Status", "Source"], [[safe_esc(e.get("type")), safe_esc(e.get("count")), safe_esc(" / ".join(x for x in [e.get("hours"), e.get("status")] if x)), safe_esc(e.get("provenance"))] for e in eqs]) if eqs else "<i>Equipment: Not Reported</i>")
         + "</div>",
         unsafe_allow_html=True,
     )
 
-    # --- SECTION 5: WORK PROGRESS ---
-    act_rows = [
-        [
-            safe_esc(a.get("activity"), "Needs Confirmation"),
-            safe_esc(a.get("location"), "Needs Confirmation"),
-            safe_esc(a.get("quantity"), "Needs Confirmation"),
-            safe_esc(a.get("unit"), "Needs Confirmation"),
-            safe_esc(a.get("status"), "Needs Confirmation"),
-            safe_esc(a.get("remarks"), "—"),
-            provenance_badge_html(a.get("provenance", "")),
-            render_quote_html(a.get("evidence_quote")),
-        ]
-        for a in d.get("activities", [])
-    ]
+    dls = d.get("delays", [])
+    iss = d.get("issues", [])
     st.markdown(
-        f'<div class="glass-card sec-card sec-progress"><div class="sec-title">5. 🏗️ Work Progress</div>'
-        + (_html_table(["Activity Description", "Location", "Quantity", "Unit", "Status", "Remarks", "Provenance", "Original Quote"], act_rows) if act_rows else "<i>Not Reported</i>")
+        '<div class="card"><div class="card-title">4. Delays, Materials & Issues</div>'
+        + (_tbl_html(["Affected Activity", "Duration (EN)", "Stated Cause", "Action", "Original Quote"], [[safe_esc(dl.get("activity"), "Needs Conf."), safe_esc(dl.get("duration"), "Needs Conf."), safe_esc(dl.get("cause"), "Needs Conf."), safe_esc(dl.get("action")), render_quote_html(dl.get("evidence_quote"))] for dl in dls]) if dls else "<i>Delays: None reported.</i>")
+        + (("<br>" + _tbl_html(["Issue / Observation", "Location", "Action", "Responsible"], [[safe_esc(i.get("observation")), safe_esc(i.get("location")), safe_esc(i.get("action")), safe_esc(i.get("responsible"))] for i in iss])) if iss else "")
         + "</div>",
         unsafe_allow_html=True,
     )
 
-    # --- SECTION 6: MATERIALS ---
-    mat_rows = [
-        [safe_esc(m.get("material"), "Needs Confirmation"), safe_esc(m.get("quantity"), "Needs Confirmation"), safe_esc(m.get("unit"), "—"), provenance_badge_html(m.get("provenance", "")), render_quote_html(m.get("evidence_quote"))]
-        for m in d.get("materials", [])
-    ]
-    st.markdown(
-        f'<div class="glass-card sec-card sec-materials"><div class="sec-title">6. 📦 Materials</div>'
-        + (_html_table(["Material Type", "Quantity", "Unit", "Provenance", "Original Quote"], mat_rows) if mat_rows else "<i>Not Reported (included only when explicitly stated)</i>")
-        + "</div>",
-        unsafe_allow_html=True,
-    )
-
-    # --- SECTION 7: DELAYS / BLOCKERS ---
-    dl_rows = [
-        [
-            safe_esc(dl.get("activity"), "Needs Confirmation"),
-            safe_esc(dl.get("duration"), "Needs Confirmation"),
-            safe_esc(dl.get("cause"), "Needs Confirmation"),
-            safe_esc(dl.get("action")),
-            safe_esc(dl.get("follow_up")),
-            render_quote_html(dl.get("evidence_quote")),
-        ]
-        for dl in d.get("delays", [])
-    ]
-    st.markdown(
-        f'<div class="glass-card sec-card sec-delays"><div class="sec-title">7. ⚠️ Delays / Blockers</div>'
-        + (_html_table(["Affected Activity", "Duration", "Stated Cause", "Action Taken", "Follow-up", "Original Quote"], dl_rows) if dl_rows else "<i>No delays reported.</i>")
-        + "</div>",
-        unsafe_allow_html=True,
-    )
-
-    # --- SECTION 8: QUALITY / SAFETY / ISSUES ---
-    is_rows = [
-        [
-            safe_esc(i.get("observation"), "Needs Confirmation"),
-            safe_esc(i.get("location")),
-            safe_esc(i.get("action")),
-            safe_esc(i.get("responsible")),
-            provenance_badge_html(i.get("provenance", "")),
-        ]
-        for i in d.get("issues", [])
-    ]
-    st.markdown(
-        f'<div class="glass-card sec-card sec-safety"><div class="sec-title">8. 🛡️ Quality / Safety / Other Issues (NO Certification)</div>'
-        + (_html_table(["Observation", "Location", "Action", "Responsible", "Provenance"], is_rows) if is_rows else "<i>No observations reported. This prototype does NOT certify safety or quality compliance.</i>")
-        + "</div>",
-        unsafe_allow_html=True,
-    )
-
-    # --- SECTION 9: PHOTOGRAPHIC RECORD ---
-    st.markdown('<div class="glass-card sec-card sec-photos"><div class="sec-title">9. 📸 Photographic Record</div></div>', unsafe_allow_html=True)
+    st.markdown('<div class="card"><div class="card-title">5. Photographic Record</div>', unsafe_allow_html=True)
     if photos:
-        # Group photos by activity assignment
-        assigned = [p for p in photos if p.get("activity_ref") and p.get("activity_ref") != "Unassigned Photo Bucket"]
-        unassigned = [p for p in photos if not p.get("activity_ref") or p.get("activity_ref") == "Unassigned Photo Bucket"]
-        if assigned:
-            st.markdown("**Linked to Activities:**")
+        linked = [p for p in photos if (p.get("activity_id") or UNASSIGNED_ID) != UNASSIGNED_ID]
+        unlinked = [p for p in photos if (p.get("activity_id") or UNASSIGNED_ID) == UNASSIGNED_ID]
+        if linked:
+            st.markdown(f"**Linked Photos ({len(linked)}):**")
             cols = st.columns(2)
-            for idx, p in enumerate(assigned):
+            for idx, p in enumerate(linked):
+                act = get_activity_by_id(p["activity_id"])
+                lbl = format_activity_label(act) if act else p["activity_id"]
                 with cols[idx % 2]:
-                    st.image(p["bytes"], caption=f"{p['id']} ({p['filename']}) → {p['activity_ref']}", width="stretch")
-                    st.caption(f"Caption: {p.get('caption') or '—'} | Date: {p.get('capture_date') or 'Not Reported'}")
-        if unassigned:
-            st.markdown("**🗂️ Unassigned Photo Bucket (Pending Engineer Mapping):**")
+                    st.image(p["bytes"], caption=f"{p['id']} → {lbl}", width="stretch")
+                    st.caption(f"{p.get('caption') or '—'} | Date: {p.get('capture_date') or 'Not Reported'}")
+        if unlinked:
+            st.markdown(f"**Unassigned Photo Bucket ({len(unlinked)}):**")
             cols = st.columns(2)
-            for idx, p in enumerate(unassigned):
+            for idx, p in enumerate(unlinked):
                 with cols[idx % 2]:
                     st.image(p["bytes"], caption=f"{p['id']} ({p['filename']}) — Unassigned", width="stretch")
-                    st.caption(f"Caption: {p.get('caption') or '—'} | Date: {p.get('capture_date') or 'Not Reported'}")
     else:
-        st.caption("No site photographs attached.")
+        st.caption("No photographs attached.")
+    st.markdown("</div>", unsafe_allow_html=True)
 
-    # --- SECTION 10: NEXT-DAY PLAN ---
-    ns_rows = [
-        [safe_esc(n.get("planned_activity"), "Needs Confirmation"), safe_esc(n.get("dependency")), provenance_badge_html(n.get("provenance", ""))]
-        for n in d.get("next_steps", [])
-    ]
-    st.markdown(
-        f'<div class="glass-card sec-card sec-plan"><div class="sec-title">10. 📅 Next-Day Plan</div>'
-        + (_html_table(["Planned Activity", "Dependencies", "Provenance"], ns_rows) if ns_rows else "<i>Not Reported</i>")
-        + "</div>",
-        unsafe_allow_html=True,
-    )
-
-    # --- SECTION 11: REVIEW / SIGN-OFF ---
-    st.markdown(
-        f"""
-        <div class="glass-card sec-card sec-signoff">
-            <div class="sec-title">11. ✅ Review / Sign-off</div>
-            {_html_table(
-                ["Prepared By", "Reviewed By", "Approval Status", "Timestamp"],
-                [[
-                    safe_esc(meta.get("prepared_by")),
-                    safe_esc(meta.get("reviewed_by")),
-                    status_badge_html(st.session_state["approval_status"]),
-                    safe_esc(st.session_state["approval_timestamp"], "Pending Approval"),
-                ]]
-            )}
-            <div style="margin-top:0.5rem; font-size:0.84rem; color:#455A64;"><b>Notes:</b> {safe_esc(st.session_state.get('reviewer_comments'), '—')}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # --- SECTION 12: APPENDIX ---
-    with st.expander("12. 📎 Appendix: Full Original Transcript & Validation Flags", expanded=False):
-        st.markdown("**Original Source Transcript (Verbatim):**")
+    with st.expander("6. Appendix: Original Transcript & Validation Flags", expanded=False):
         orig = st.session_state.get("original_transcript") or "No transcript recorded."
         if is_rtl_text(orig):
-            st.markdown(f'<div class="rtl-box" dir="rtl">{html.escape(orig)}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="rtl-quote" dir="rtl">{html.escape(orig)}</div>', unsafe_allow_html=True)
         else:
             st.markdown(f'<div class="ltr-quote">{html.escape(orig)}</div>', unsafe_allow_html=True)
-        if st.session_state.get("corrected_transcript") and st.session_state.get("corrected_transcript") != orig:
-            st.markdown("**Engineer-Corrected Transcript:**")
-            corr = st.session_state.get("corrected_transcript", "")
-            if is_rtl_text(corr):
-                st.markdown(f'<div class="rtl-box" dir="rtl">{html.escape(corr)}</div>', unsafe_allow_html=True)
-            else:
-                st.markdown(f'<div class="ltr-quote">{html.escape(corr)}</div>', unsafe_allow_html=True)
-        st.markdown(f"**Validation Flags ({len(flags)}):**")
         if flags:
             for fl in flags:
                 st.markdown(f"- **[{fl['id']}] {fl['type']} ({'Required' if fl['required'] else 'Optional'})** — {fl['field']}: {fl['message']}")
@@ -4280,164 +3501,221 @@ def render_step5_preview_export() -> None:
             st.success("No open validation flags.")
 
 
+# ==============================================================================
+# 13. UTILITY VIEWS: DASHBOARD (F05), REPORT HISTORY (F01), SETTINGS (F07)
+# ==============================================================================
 def render_dashboard() -> None:
-    """Stretch Goal: KPI Cards + Plotly Manpower Bar & Work Status Pie + Compare Two Dates."""
-    st.markdown(
-        '<div class="glass-card sec-card sec-weather">'
-        '<div class="sec-title">📊 Daily Progress Summary Dashboard</div>'
-        '<div style="font-size:0.86rem; color:#52607A;">Real-time counts strictly from your current report facts (zero invented metrics!).</div>'
-        "</div>",
-        unsafe_allow_html=True,
-    )
-
+    """F05: Real metrics, quantities strictly grouped BY UNIT, trends across saved reports."""
+    st.markdown('<div class="card"><div class="card-title">Dashboard & Site Insights</div><div style="font-size:0.86rem;color:#4A5F72;">Live metrics derived strictly from verified/extracted facts (zero invented numbers).</div></div>', unsafe_allow_html=True)
     d = st.session_state["dpr_data"]
-    n_act = len(d.get("activities", []))
+    hist = st.session_state.get("report_history", [])
     total_mp = sum(int(m.get("headcount") or 0) for m in d.get("manpower", []))
-    n_issues = len(d.get("issues", []))
-    n_delays = len(d.get("delays", []))
-    n_conflicts = sum(1 for f in st.session_state["validation_flags"] if f["type"] == "Conflict")
-
     st.markdown(
         f"""
-        <div class="kpi-grid">
-            <div class="kpi-card kpi-orange">
-                <div class="kpi-label">🏗️ TOTAL ACTIVITIES</div>
-                <div class="kpi-value">{n_act}</div>
-                <div class="kpi-sub">Extracted work items</div>
-            </div>
-            <div class="kpi-card kpi-blue">
-                <div class="kpi-label">👷 TOTAL MANPOWER</div>
-                <div class="kpi-value">{total_mp}</div>
-                <div class="kpi-sub">{len(d.get('manpower', []))} trade entries</div>
-            </div>
-            <div class="kpi-card kpi-red">
-                <div class="kpi-label">⚠️ REPORTED DELAYS</div>
-                <div class="kpi-value">{n_delays}</div>
-                <div class="kpi-sub">{n_conflicts} conflict flag(s)</div>
-            </div>
-            <div class="kpi-card kpi-teal">
-                <div class="kpi-label">🛡️ OPEN ISSUES / BLOCKERS</div>
-                <div class="kpi-value">{n_issues}</div>
-                <div class="kpi-sub">{len(st.session_state['photos'])} site photo(s)</div>
-            </div>
+        <div class="kpi-row">
+            <div class="kpi-box"><div class="kpi-lbl">Saved Reports</div><div class="kpi-val">{len(hist)}</div><div class="kpi-sub">In history</div></div>
+            <div class="kpi-box orange"><div class="kpi-lbl">Activities (Current)</div><div class="kpi-val">{len(d.get("activities", []))}</div><div class="kpi-sub">Extracted items</div></div>
+            <div class="kpi-box green"><div class="kpi-lbl">Manpower (Current)</div><div class="kpi-val">{total_mp}</div><div class="kpi-sub">{len(d.get("manpower", []))} trade rows</div></div>
+            <div class="kpi-box red"><div class="kpi-lbl">Delays / Issues</div><div class="kpi-val">{len(d.get("delays", []))} / {len(d.get("issues", []))}</div><div class="kpi-sub">Active report</div></div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    ch1, ch2 = st.columns(2)
-    with ch1:
+    c1, c2 = st.columns(2)
+    with c1:
         if d.get("manpower"):
-            mp_df = pd.DataFrame([{"Trade": m.get("trade") or "Unconfirmed", "Headcount": int(m.get("headcount") or 0)} for m in d["manpower"]])
-            mp_agg = mp_df.groupby("Trade", as_index=False)["Headcount"].sum()
-            fig_bar = px.bar(
-                mp_agg,
-                x="Trade",
-                y="Headcount",
-                color="Trade",
-                title="Manpower by Trade",
-                text_auto=True,
-                color_discrete_sequence=["#004E89", "#FF6B35", "#00897B", "#7B2CBF", "#0288D1"],
-            )
-            fig_bar.update_layout(paper_bgcolor="rgba(255,255,255,0.85)", plot_bgcolor="rgba(255,255,255,0.0)", showlegend=False, height=340)
-            st.plotly_chart(fig_bar, width="stretch")
+            mdf = pd.DataFrame([{"Trade": m.get("trade") or "Unconfirmed", "Headcount": int(m.get("headcount") or 0)} for m in d["manpower"]]).groupby("Trade", as_index=False)["Headcount"].sum()
+            fig = px.bar(mdf, x="Trade", y="Headcount", title="Manpower by Trade", text_auto=True, color_discrete_sequence=["#122B3D"])
+            fig.update_layout(height=320, paper_bgcolor="#FFFFFF", plot_bgcolor="#F8FAFC")
+            st.plotly_chart(fig, width="stretch")
         else:
-            st.info("Add manpower entries or load Demo Sample to see Manpower by Trade chart.")
-
-    with ch2:
-        if d.get("activities"):
-            st_df = pd.DataFrame([{"Status": a.get("status") or "Needs Confirmation"} for a in d["activities"]])
-            st_agg = st_df.value_counts().reset_index(name="Count")
-            fig_pie = px.pie(
-                st_agg,
-                names="Status",
-                values="Count",
-                hole=0.45,
-                title="Work Progress Status Breakdown",
-                color_discrete_sequence=["#00C853", "#FF6B35", "#FFB300", "#0288D1", "#D32F2F"],
-            )
-            fig_pie.update_layout(paper_bgcolor="rgba(255,255,255,0.85)", height=340)
-            st.plotly_chart(fig_pie, width="stretch")
+            st.info("No manpower data in current report.")
+    with c2:
+        # F05: Quantities strictly grouped BY UNIT (never mix m³ with sqft!)
+        qty_rows = [
+            {"Unit": a["unit"], "Executed": float(a["quantity"]), "Planned": float(a["planned_quantity"]) if a.get("planned_quantity") is not None else None}
+            for a in d.get("activities", [])
+            if a.get("quantity") is not None and a.get("unit")
+        ]
+        if qty_rows:
+            qdf = pd.DataFrame(qty_rows)
+            summary = []
+            for unit, grp in qdf.groupby("Unit"):
+                exec_sum = grp["Executed"].sum()
+                has_plan = grp["Planned"].notna().all() and grp["Planned"].sum() > 0
+                pct_str = f"{min(100.0, (exec_sum / grp['Planned'].sum()) * 100):.1f}%" if has_plan else "No valid planned qty"
+                summary.append({"Unit": unit, "Executed Total": round(exec_sum, 2), "Progress %": pct_str})
+            st.markdown("**Activity Quantities by Unit**")
+            st.dataframe(pd.DataFrame(summary), width="stretch", hide_index=True)
         else:
-            st.info("Add activities or load Demo Sample to see Work Status chart.")
+            st.info("No quantities with explicit units in current report.")
 
-    # Save & Compare Two Dates
-    st.markdown("---")
-    st.markdown("### 📅 Compare Two Reporting Dates")
-    if st.button("💾 Snapshot Current Report to Session Archive", key="btn_save_snap"):
-        save_current_snapshot()
-        st.toast("Snapshot saved for date comparison!", icon="📅")
-        st.rerun()
-
-    archive = st.session_state.get("saved_reports", [])
-    if len(archive) >= 2:
-        labels = [f"{r['report_date']} — {r['report_no']} ({r['status']})" for r in archive]
-        cc1, cc2 = st.columns(2)
-        with cc1:
-            idx_a = st.selectbox("Select Date A (Baseline)", range(len(labels)), index=0, format_func=lambda i: labels[i], key="cmp_a")
-        with cc2:
-            idx_b = st.selectbox("Select Date B (Compare)", range(len(labels)), index=len(labels) - 1, format_func=lambda i: labels[i], key="cmp_b")
-        ra, rb = archive[idx_a], archive[idx_b]
-        cmp_df = pd.DataFrame(
-            [
-                {"Metric": "Activities", "Date A": ra["activities"], "Date B": rb["activities"], "Change": rb["activities"] - ra["activities"]},
-                {"Metric": "Manpower", "Date A": ra["manpower"], "Date B": rb["manpower"], "Change": rb["manpower"] - ra["manpower"]},
-                {"Metric": "Equipment", "Date A": ra["equipment"], "Date B": rb["equipment"], "Change": rb["equipment"] - ra["equipment"]},
-                {"Metric": "Delays", "Date A": ra["delays"], "Date B": rb["delays"], "Change": rb["delays"] - ra["delays"]},
-                {"Metric": "Open Issues", "Date A": ra["issues"], "Date B": rb["issues"], "Change": rb["issues"] - ra["issues"]},
-            ]
-        )
-        st.dataframe(cmp_df, width="stretch", hide_index=True)
-
-        fig_cmp = go.Figure(
-            data=[
-                go.Bar(name=ra["report_date"], x=cmp_df["Metric"], y=cmp_df["Date A"], marker_color="#004E89"),
-                go.Bar(name=rb["report_date"], x=cmp_df["Metric"], y=cmp_df["Date B"], marker_color="#FF6B35"),
-            ]
-        )
-        fig_cmp.update_layout(barmode="group", title="Side-by-Side Comparison", paper_bgcolor="rgba(255,255,255,0.85)", height=320)
-        st.plotly_chart(fig_cmp, width="stretch")
-    else:
-        st.info("Load Demo Sample or save snapshots of two reports to compare reporting dates side-by-side.")
+    if len(hist) >= 2:
+        hdf = pd.DataFrame(hist).sort_values("report_date")
+        fig_tr = go.Figure()
+        fig_tr.add_trace(go.Bar(name="Manpower", x=hdf["key"], y=hdf["manpower_total"], marker_color="#122B3D"))
+        fig_tr.add_trace(go.Bar(name="Delays", x=hdf["key"], y=hdf["delays_count"], marker_color="#F97316"))
+        fig_tr.update_layout(barmode="group", title="Manpower & Delays Trend Across Saved Revisions", height=320, paper_bgcolor="#FFFFFF", plot_bgcolor="#F8FAFC")
+        st.plotly_chart(fig_tr, width="stretch")
 
 
-# ==============================================================================
-# 7. MAIN ENTRYPOINT: HEADER + MOBILE-FRIENDLY TOP NAV + ACTIVE PAGE
-# ==============================================================================
-render_hero_and_stepper()
+def render_report_history() -> None:
+    """F01: Persistent runtime report archive with reopen, JSON backup & restore."""
+    st.markdown('<div class="card"><div class="card-title">Report History & Revisions</div><div style="font-size:0.86rem;color:#4A5F72;">Reopen saved drafts or approved revisions. Export a JSON backup for permanent archival outside Streamlit Cloud sessions.</div></div>', unsafe_allow_html=True)
 
-# Compact mobile-friendly horizontal quick-jump pills (mirrors sidebar so 360px phones work easily!)
-tab_cols = st.columns(6)
-short_labels = ["1. Header", "2. Capture", "3. AI Draft", "4. Review", "5. DPR/PDF", "6. Stats"]
-for i, (page_name, short_lbl) in enumerate(zip(NAV_ITEMS, short_labels)):
-    with tab_cols[i]:
-        is_cur = st.session_state["nav_page"] == page_name
-        if st.button(short_lbl, type="primary" if is_cur else "secondary", width="stretch", key=f"top_nav_{i}"):
-            if not is_cur:
-                st.session_state["nav_page"] = page_name
+    hist = st.session_state.get("report_history", [])
+    hc1, hc2, hc3 = st.columns([1.2, 1.0, 1.0])
+    with hc1:
+        if st.button("Save Current Report Snapshot", type="primary", width="stretch", key="hist_save_now"):
+            save_report_to_history()
+            st.success("Snapshot saved.")
+            st.rerun()
+    with hc2:
+        st.download_button("Export Full History JSON", data=json.dumps(hist, ensure_ascii=False, indent=2).encode("utf-8"), file_name="sitereport_history_backup.json", mime="application/json", width="stretch", key="hist_exp")
+    with hc3:
+        if st.button("New Blank Report", type="secondary", width="stretch", key="hist_new"):
+            reset_current_report()
+            navigate_to("Project Details")
+            st.rerun()
+
+    imp = st.file_uploader("Restore History Backup (.json)", type=["json"], key="hist_imp")
+    if imp is not None:
+        try:
+            loaded = json.loads(imp.getvalue().decode("utf-8"))
+            if isinstance(loaded, list):
+                st.session_state["report_history"] = loaded
+                save_history_to_disk(loaded)
+                st.success(f"Restored {len(loaded)} record(s).")
+        except Exception:
+            st.error("Invalid history JSON file.")
+
+    if hist:
+        summary_df = pd.DataFrame([{
+            "Key": r["key"], "Date": r["report_date"], "Project": r["project_name"],
+            "Status": r["status"], "Source": r["data_origin"], "Activities": r["activities_count"],
+            "Manpower": r["manpower_total"], "Delays": r["delays_count"],
+        } for r in hist])
+        st.dataframe(summary_df, width="stretch", hide_index=True)
+
+        sel_key = st.selectbox("Open Saved Report Revision", [r["key"] for r in hist], key="hist_open_sel")
+        if st.button("Open Selected Revision", type="secondary", key="hist_open_btn"):
+            rec = next((r for r in hist if r["key"] == sel_key), None)
+            if rec and rec.get("snapshot"):
+                snap = rec["snapshot"]
+                sm = dict(snap["project_meta"])
+                try:
+                    sm["report_date"] = dt.date.fromisoformat(str(sm["report_date"]))
+                except Exception:
+                    sm["report_date"] = dt.date.today()
+                st.session_state["project_meta"] = sm
+                st.session_state["original_transcript"] = snap.get("original_transcript", "")
+                st.session_state["corrected_transcript"] = snap.get("corrected_transcript", "")
+                st.session_state["dpr_data"] = snap.get("dpr_data", empty_dpr_data())
+                st.session_state["reviewer_comments"] = snap.get("reviewer_comments", "")
+                st.session_state["revision_no"] = int(rec.get("revision_no", 1))
+                st.session_state["approval_status"] = rec.get("status", "Draft")
+                st.session_state["approval_timestamp"] = rec.get("approval_timestamp", "")
+                st.session_state["approved_fingerprint"] = snap.get("approved_fingerprint", "")
+                st.session_state["data_origin"] = rec.get("data_origin", "manual")
+                navigate_to("Review")
                 st.rerun()
+    else:
+        st.info("No saved reports yet. Approve a report or click 'Save Current Report Snapshot'.")
 
-page = st.session_state["nav_page"]
+
+def render_settings() -> None:
+    """Restricted Settings screen: API key, free-tier models, demos, & F07 diagnostic log."""
+    st.markdown('<div class="card"><div class="card-title">Settings & API Configuration (Free Tier)</div><div style="font-size:0.86rem;color:#4A5F72;">Configure Groq free-tier API settings outside the everyday field workflow. Never commit secrets to GitHub.</div></div>', unsafe_allow_html=True)
+
+    key_in = st.text_input(
+        "Groq API Key (Free Account — console.groq.com)",
+        type="password",
+        value=st.session_state["groq_api_key_input"],
+        placeholder="gsk_... (or set GROQ_API_KEY in Streamlit Secrets)",
+        key="set_api_key",
+    )
+    st.session_state["groq_api_key_input"] = key_in
+    active_key = get_groq_api_key()
+    if active_key:
+        st.success("Groq API key is active (stored in memory / secrets only).")
+        if st.button("Detect Free Models for My Key", type="secondary", key="set_detect_models"):
+            stt_m, llm_m, err = fetch_available_groq_models(active_key)
+            if err:
+                st.warning(err)
+            else:
+                st.session_state["available_whisper_models"] = stt_m
+                st.session_state["available_llm_models"] = llm_m
+                st.session_state["whisper_model"] = stt_m[0]
+                st.session_state["llm_model"] = llm_m[0]
+                st.success(f"Detected {len(stt_m)} STT and {len(llm_m)} LLM models.")
+    else:
+        st.info("No Groq key configured — app runs smoothly using offline Rule-Based Fallback and preloaded demo presets.")
+
+    w_opts = st.session_state["available_whisper_models"]
+    st.session_state["whisper_model"] = st.selectbox("Whisper STT Model (Free Tier)", w_opts, index=w_opts.index(st.session_state["whisper_model"]) if st.session_state["whisper_model"] in w_opts else 0, key="set_w_model")
+    l_opts = st.session_state["available_llm_models"]
+    st.session_state["llm_model"] = st.selectbox("Extraction LLM (Free Open-Weight)", l_opts, index=l_opts.index(st.session_state["llm_model"]) if st.session_state["llm_model"] in l_opts else 0, key="set_l_model")
+
+    st.markdown("---")
+    st.markdown("#### Demo Presets & Testing")
+    dc1, dc2, dc3, dc4 = st.columns(4)
+    with dc1:
+        if st.button("Load Audit Demo Story", type="primary", width="stretch", key="set_d1"):
+            load_demo_preset("audit_demo")
+            navigate_to("AI Draft")
+            st.rerun()
+    with dc2:
+        if st.button("Load Urdu Mixed Demo", width="stretch", key="set_d2"):
+            load_demo_preset("urdu_missing")
+            navigate_to("AI Draft")
+            st.rerun()
+    with dc3:
+        if st.button("Load Conflict Test Demo", width="stretch", key="set_d3"):
+            load_demo_preset("conflict")
+            navigate_to("Review")
+            st.rerun()
+    with dc4:
+        if st.button("Reset Active Report", width="stretch", key="set_clr"):
+            reset_current_report()
+            navigate_to("Project Details")
+            st.rerun()
+
+    st.markdown("---")
+    st.markdown("#### Diagnostic Event Log (No Secrets or Raw Audio)")
+    logs = st.session_state.get("diagnostic_log", [])
+    if logs:
+        st.dataframe(pd.DataFrame(logs), width="stretch", hide_index=True)
+    else:
+        st.caption("No events logged yet.")
+
+
+# ==============================================================================
+# 14. MAIN ROUTER (Single Source of Truth — B04)
+# ==============================================================================
+render_sidebar()
+render_top_header_and_progress()
+
+screen = st.session_state["current_screen"]
 try:
-    if page == "New Report":
-        render_step1_new_report()
-    elif page == "Capture":
-        render_step2_capture()
-    elif page == "Transcript & AI Draft":
-        render_step3_transcript_and_extract()
-    elif page == "Review & Validate":
-        render_step4_review_validate()
-    elif page == "DPR Preview & Export":
-        render_step5_preview_export()
-    elif page == "Dashboard":
+    if screen == "Project Details":
+        render_screen1_project_details()
+    elif screen == "Capture":
+        render_screen2_capture()
+    elif screen == "AI Draft":
+        render_screen3_ai_draft()
+    elif screen == "Review":
+        render_screen4_review()
+    elif screen == "PDF Preview":
+        render_screen5_pdf_preview()
+    elif screen == "Dashboard":
         render_dashboard()
-except Exception as top_exc:
-    st.error(f"An unexpected error occurred (app did not crash): {top_exc}")
-    if st.button("🔄 Reload Current View"):
+    elif screen == "Report History":
+        render_report_history()
+    elif screen == "Settings":
+        render_settings()
+except Exception as exc:
+    log_event("ui", "unexpected_error", str(exc)[:180])
+    st.error("An unexpected error occurred, but your draft data is preserved in session memory.")
+    if st.button("Reload Current Screen"):
         st.rerun()
-
-# Mobile sticky bottom hint bar
-st.markdown(
-    '<div class="mobile-sticky-note">📱 Tap <b>5. DPR/PDF</b> anytime above to preview &amp; export your Daily Progress Report</div>',
-    unsafe_allow_html=True,
-)
