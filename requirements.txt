@@ -1,5 +1,0 @@
-streamlit
-google-generativeai
-Pillow
-fpdf2
-pandas
